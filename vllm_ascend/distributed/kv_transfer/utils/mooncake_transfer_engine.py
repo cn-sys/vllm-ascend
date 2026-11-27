@@ -1,5 +1,7 @@
 import threading
 
+from vllm.logger import logger
+
 
 class GlobalTE:
     def __init__(self):
@@ -47,22 +49,54 @@ class GlobalTE:
                     self.transfer_engine = engine
         return self.transfer_engine
 
-    def register_buffer(self, ptrs: list[int], sizes: list[int]):
+    def register_buffer(self, ptrs: list[int], sizes: list[int]) -> list[tuple[int, int]]:
+        """Register new regions and return the regions owned by this call."""
         with self.register_buffer_lock:
             assert self.transfer_engine is not None, "Transfer engine must be initialized"
-            # Admit late-created staging buffers without registering known
-            # regions twice. Dropped regions remain known: only
-            # reregister_buffer() restores them after sleep or partial failure.
             known_regions = set(self.registered_buffers)
-            for ptr, size in zip(ptrs, sizes):
-                ptr, size = int(ptr), int(size)
-                if (ptr, size) in known_regions:
-                    continue
-                ret_value = self.transfer_engine.register_memory(ptr, size)
-                if ret_value != 0:
-                    raise RuntimeError(f"Mooncake memory registration failed for ptr={ptr:#x}, ret_value={ret_value}")
-                self.registered_buffers.append((ptr, size))
-                known_regions.add((ptr, size))
+            registered: list[tuple[int, int]] = []
+            try:
+                for ptr, size in zip(ptrs, sizes):
+                    ptr, size = int(ptr), int(size)
+                    if (ptr, size) in known_regions:
+                        continue
+                    ret_value = self.transfer_engine.register_memory(ptr, size)
+                    if ret_value != 0:
+                        raise RuntimeError(
+                            f"Mooncake memory registration failed for ptr={ptr:#x}, ret_value={ret_value}"
+                        )
+                    self.registered_buffers.append((ptr, size))
+                    known_regions.add((ptr, size))
+                    registered.append((ptr, size))
+            except Exception:
+                self._release_buffers(registered)
+                raise
+            return registered
+
+    def release_buffers(self, regions: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Release startup-owned regions, retaining failures for a later retry."""
+        with self.register_buffer_lock:
+            return self._release_buffers(regions)
+
+    def _release_buffers(self, regions: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        # Caller holds register_buffer_lock. Keep every native registration
+        # accounted for, including a failed rollback after partial registration.
+        remaining = []
+        for ptr, size in regions:
+            if (ptr, size) not in self.registered_buffers:
+                continue
+            try:
+                if ptr not in self._unregistered_ptrs:
+                    ret_value = self.transfer_engine.unregister_memory(ptr)
+                    if ret_value != 0:
+                        raise RuntimeError(f"ret_value={ret_value}")
+            except Exception as error:
+                logger.warning("Mooncake memory rollback failed for ptr=%#x, error=%s", ptr, error)
+                remaining.append((ptr, size))
+                continue
+            self.registered_buffers.remove((ptr, size))
+            self._unregistered_ptrs.discard(ptr)
+        return remaining
 
     def unregister_buffer(self):
         with self.register_buffer_lock:
