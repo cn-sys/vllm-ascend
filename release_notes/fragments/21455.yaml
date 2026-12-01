@@ -1,0 +1,4 @@
+pr: 21455
+entries:
+  - category: bugfix
+    text: Fixed incorrect generated text in Mooncake layerwise prefill/decode deployments using interleaved KV caches. Upgrade both prefill and decode endpoints when using non-contiguous KV caches; legacy contiguous-cache metadata remains supported.

@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Transport helpers shared by the mooncake v1 KV connectors.
 
-The helpers in this module are byte-for-byte copies of the definitions that used
-to live in ``mooncake_connector``. They are collected here so that both V1
-connectors (pull and layerwise) share one implementation and the unit tests have
-a single patch target.
+These helpers originated in ``mooncake_connector``. Both V1 connectors (pull
+and layerwise) share this implementation and a single unit-test patch target.
 
 They are intentionally **not** imported from the V2 ``mooncake/utils.py``:
 

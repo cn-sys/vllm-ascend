@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pull (non-layerwise) mooncake V1 worker.
 
-The class used to live inside mooncake_connector. The shutdown and
-startup-readiness scaffold moved to mooncake_v1/base/worker.py; the class
-keeps every other method verbatim and imports the package modules directly
-instead of going through the entry module.
+Owns cache registration, transfer queues, and peer resources. Shared startup
+readiness and shutdown handling live in mooncake_v1/base/worker.py.
 """
 
 import copy
@@ -156,9 +154,13 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
     def _close_shutdown_resources(self) -> None:
         if self.kv_recv_thread is not None:
             try:
-                self._shutdown_recv_executor(self.kv_recv_thread.executor)
+                if not self._shutdown_recv_executor(self.kv_recv_thread.executor):
+                    self._startup_rollback_unsafe = True
+                    return
             except Exception as error:
+                self._startup_rollback_unsafe = True
                 logger.warning("Failed to shutdown mooncake recv executor. error=%s. ", error)
+                return
             try:
                 self.kv_recv_thread.remote_socket_pool.close()
             except Exception as error:
@@ -283,7 +285,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
         # _rollback_registered_kv_buffer().
         self._registered_kv_buffers: list[tuple[int, int]] = []
 
-    def _shutdown_recv_executor(self, executor) -> None:
+    def _shutdown_recv_executor(self, executor) -> bool:
         """Stop the recv executor without waiting forever on in-flight transfers.
 
         ThreadPoolExecutor.shutdown(wait=True) blocks until every queued task
@@ -311,9 +313,11 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
                 "Mooncake recv executor did not shut down within %.1f s; continuing shutdown. ",
                 SHUTDOWN_JOIN_TIMEOUT_SECONDS,
             )
-            return
+            return False
         if errors:
             logger.warning("Failed to shutdown mooncake recv executor. error=%s. ", errors[0])
+            return False
+        return True
 
     def _rollback_registered_kv_buffer(self) -> None:
         """Release the native KV buffer registration made by this startup.
@@ -322,7 +326,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
         rolled back, so a registration owned by another connector or an earlier
         startup is left untouched. Normal shutdown does not unregister.
         """
-        if not getattr(self, "_registered_kv_buffers", []):
+        if not self._can_rollback_registration() or not getattr(self, "_registered_kv_buffers", []):
             return
         try:
             self._registered_kv_buffers = global_te.release_buffers(self._registered_kv_buffers)

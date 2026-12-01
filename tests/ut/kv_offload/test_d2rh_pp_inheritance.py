@@ -66,6 +66,7 @@ def make_worker(worker_cls, role):
     worker._prefill_pp_layer_partition = None
     worker.remote_local_block_map = {}
     worker.d2rh_thread = None
+    worker._registered_kv_buffers = []
     # Two groups own different cache components at physical layer 22;
     # retain sparse metadata indices and do not deduplicate storage aliases.
     worker._build_kv_group2layeridx = lambda: {
@@ -94,13 +95,15 @@ def test_registration_preserves_layout_and_d2rh_owns_host_regions(worker_cls, ro
 
     def ready_thread(*args, **kwargs):
         event = args[7] if role == "kv_producer" else args[11]
-        thread = MagicMock()
+        thread = MagicMock(fatal_error=None)
         thread.start.side_effect = event.set
         return thread
 
     with (
         patch.object(runtime_module, "enable_sfa_dcp_replicated_indexer", return_value=False),
-        patch.object(te_module.global_te, "register_buffer") as register,
+        patch.object(
+            te_module.global_te, "register_buffer", side_effect=lambda ptrs, sizes: list(zip(ptrs, sizes))
+        ) as register,
         patch.object(runtime_module, "KVCacheSendingThread", side_effect=ready_thread) as sender,
         patch.object(runtime_module, "KVCacheRecvingThread", side_effect=ready_thread) as receiver,
         patch.object(d2rh, "D2RHThread") as hop1,

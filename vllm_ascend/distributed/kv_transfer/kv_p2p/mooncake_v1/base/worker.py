@@ -36,6 +36,7 @@ class MooncakeConnectorWorkerBase:
     _thread_label: str
     _shutdown_lock: Any
     _shutdown_complete: bool
+    _registered_kv_buffers: list[tuple[int, int]]
     engine_id: str
     _shutdown_log_name: str
     _ready_thread_failed_message: str
@@ -58,6 +59,7 @@ class MooncakeConnectorWorkerBase:
             self._shutdown_complete = True
         label_lower = self._thread_label.lower()
         threads = [t for t in self._transfer_threads() if t is not None]
+        self._startup_rollback_unsafe = False
         for thread in threads:
             try:
                 thread.stop()
@@ -72,6 +74,7 @@ class MooncakeConnectorWorkerBase:
             try:
                 thread.join(timeout=SHUTDOWN_JOIN_TIMEOUT_SECONDS)
                 if thread.is_alive():
+                    self._startup_rollback_unsafe = True
                     logger.warning(
                         "%s thread did not stop within %.1f s. thread=%s. ",
                         self._thread_label,
@@ -79,6 +82,7 @@ class MooncakeConnectorWorkerBase:
                         thread.name,
                     )
             except Exception as error:
+                self._startup_rollback_unsafe = True
                 logger.warning(
                     "Failed to join %s thread. thread=%s. error=%s. ",
                     label_lower,
@@ -93,8 +97,15 @@ class MooncakeConnectorWorkerBase:
                 self.engine_id,
                 fatal_error,
             )
-        self._close_shutdown_resources()
+        if not self._startup_rollback_unsafe:
+            self._close_shutdown_resources()
         logger.info("%s shutdown complete. engine_id=%s", self._shutdown_log_name, self.engine_id)
+
+    def _can_rollback_registration(self) -> bool:
+        if getattr(self, "_startup_rollback_unsafe", False):
+            logger.warning("Retaining Mooncake registrations because transfer work has not stopped.")
+            return False
+        return True
 
     def _wait_until_ready(self, thread, ready_event) -> None:
         """Wait for a transfer thread to become ready; roll back on failure.
@@ -114,6 +125,13 @@ class MooncakeConnectorWorkerBase:
                 self._rollback_registration()
                 raise RuntimeError(self._ready_timeout_message)
             time.sleep(3)
+        # Some threads set ready before entering their loop. A failure between
+        # that signal and this check must not be reported as successful startup.
+        error = getattr(thread, "fatal_error", None)
+        if error is not None or not thread.is_alive():
+            self.shutdown()
+            self._rollback_registration()
+            raise RuntimeError(self._ready_thread_failed_message) from error
 
     def _claim_kv_buffer_registration(self, register_regions) -> None:
         """Track only new regions registered by this worker's startup."""

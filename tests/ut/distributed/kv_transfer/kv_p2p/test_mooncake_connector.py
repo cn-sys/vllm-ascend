@@ -3426,15 +3426,15 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
             ),
             patch(
                 "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.worker.global_te.register_buffer",
-                return_value=None,
+                side_effect=lambda ptrs, sizes: list(zip(ptrs, sizes)),
             ),
             patch(
                 "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.worker.KVCacheSendingThread",
-                MagicMock(),
+                MagicMock(return_value=MagicMock(fatal_error=None)),
             ),
             patch(
                 "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.worker.KVCacheRecvingThread",
-                MagicMock(),
+                MagicMock(return_value=MagicMock(fatal_error=None)),
             ),
             patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.worker.logger", MagicMock()),
             patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.worker.threading.Event", MagicMock()),

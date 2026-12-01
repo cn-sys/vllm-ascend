@@ -58,7 +58,7 @@ def test_startup_timeout_constants_are_five_minutes():
 
 def test_pull_wait_until_ready_ready_path_does_not_rollback():
     worker = _make_pull_worker()
-    thread = MagicMock()
+    thread = MagicMock(fatal_error=None)
     thread.is_alive.return_value = True
     ready_event = MagicMock()
     ready_event.is_set.return_value = True
@@ -70,7 +70,7 @@ def test_pull_wait_until_ready_ready_path_does_not_rollback():
 
 def test_pull_wait_until_ready_thread_exit_rolls_back():
     worker = _make_pull_worker()
-    thread = MagicMock()
+    thread = MagicMock(fatal_error=None)
     thread.is_alive.return_value = False
     ready_event = MagicMock()
     ready_event.is_set.return_value = False
@@ -84,7 +84,7 @@ def test_pull_wait_until_ready_thread_exit_rolls_back():
 
 def test_pull_wait_until_ready_timeout_rolls_back(monkeypatch):
     worker = _make_pull_worker()
-    thread = MagicMock()
+    thread = MagicMock(fatal_error=None)
     thread.is_alive.return_value = True
     ready_event = MagicMock()
     ready_event.is_set.return_value = False
@@ -99,7 +99,7 @@ def test_pull_wait_until_ready_timeout_rolls_back(monkeypatch):
 
 def test_layerwise_wait_until_ready_ready_path_does_not_rollback():
     worker = _make_layerwise_worker()
-    thread = MagicMock()
+    thread = MagicMock(fatal_error=None)
     thread.is_alive.return_value = True
     ready_event = MagicMock()
     ready_event.is_set.return_value = True
@@ -111,7 +111,7 @@ def test_layerwise_wait_until_ready_ready_path_does_not_rollback():
 
 def test_layerwise_wait_until_ready_thread_exit_rolls_back():
     worker = _make_layerwise_worker()
-    thread = MagicMock()
+    thread = MagicMock(fatal_error=None)
     thread.is_alive.return_value = False
     ready_event = MagicMock()
     ready_event.is_set.return_value = False
@@ -125,7 +125,7 @@ def test_layerwise_wait_until_ready_thread_exit_rolls_back():
 
 def test_layerwise_wait_until_ready_timeout_rolls_back(monkeypatch):
     worker = _make_layerwise_worker()
-    thread = MagicMock()
+    thread = MagicMock(fatal_error=None)
     thread.is_alive.return_value = True
     ready_event = MagicMock()
     ready_event.is_set.return_value = False
@@ -136,6 +136,41 @@ def test_layerwise_wait_until_ready_timeout_rolls_back(monkeypatch):
 
     assert str(excinfo.value) == "Timeout waiting for KV Cache layer thread to be ready."
     worker.shutdown.assert_called_once_with()
+
+
+@pytest.mark.parametrize("worker_factory", [_make_pull_worker, _make_layerwise_worker])
+@pytest.mark.parametrize("alive", [False, True])
+def test_ready_signal_does_not_hide_thread_failure(worker_factory, alive):
+    worker = worker_factory()
+    worker._rollback_registration = MagicMock()
+    error = RuntimeError("transfer loop failed")
+    thread = MagicMock(fatal_error=error)
+    thread.is_alive.return_value = alive
+    ready_event = threading.Event()
+    ready_event.set()
+
+    with pytest.raises(RuntimeError, match="failed to start") as excinfo:
+        worker._wait_until_ready(thread, ready_event)
+
+    assert excinfo.value.__cause__ is error
+    worker.shutdown.assert_called_once_with()
+    worker._rollback_registration.assert_called_once_with()
+
+
+@pytest.mark.parametrize("worker_factory", [_make_pull_worker, _make_layerwise_worker])
+def test_ready_signal_from_exited_thread_is_rejected(worker_factory):
+    worker = worker_factory()
+    worker._rollback_registration = MagicMock()
+    thread = MagicMock(fatal_error=None)
+    thread.is_alive.return_value = False
+    ready_event = threading.Event()
+    ready_event.set()
+
+    with pytest.raises(RuntimeError, match="failed to start"):
+        worker._wait_until_ready(thread, ready_event)
+
+    worker.shutdown.assert_called_once_with()
+    worker._rollback_registration.assert_called_once_with()
 
 
 def test_pull_get_thread_fatal_error():
@@ -242,7 +277,7 @@ def _make_registered_global_te(ptrs=(0x1000, 0x2000)):
 
 
 def _exited_thread_and_event():
-    thread = MagicMock()
+    thread = MagicMock(fatal_error=None)
     thread.is_alive.return_value = False
     ready_event = MagicMock()
     ready_event.is_set.return_value = False
@@ -331,9 +366,16 @@ def test_layerwise_rollback_tolerates_unregister_failures(monkeypatch):
 
     assert engine.unregister_memory.call_args_list == [call(0x4000), call(0x3000)]
     assert te_engine.unregister_memory.call_args_list == [call(0x5000)]
-    assert worker._registered_engine_buffers == []
+    assert worker._registered_engine_buffers == [0x3000, 0x4000]
     assert worker._registered_kv_buffers == []
     assert _is_registered(fake_te) is False
+
+    engine.unregister_memory.side_effect = None
+    engine.unregister_memory.return_value = 0
+    worker._rollback_registered_memory()
+    assert worker._registered_engine_buffers == []
+    assert engine.unregister_memory.call_args_list == [call(0x4000), call(0x3000)] * 2
+    te_engine.unregister_memory.assert_called_once_with(0x5000)
 
 
 class _OrderingThread:
@@ -363,7 +405,12 @@ class _OrderingThread:
 def test_pull_rollback_runs_after_threads_stop(monkeypatch):
     events: list[str] = []
     fake_te = MagicMock()
-    fake_te.release_buffers.side_effect = lambda regions: events.append("unregister") or []
+
+    def release_buffers(regions):
+        events.append("unregister")
+        return []
+
+    fake_te.release_buffers.side_effect = release_buffers
     monkeypatch.setattr(pull_worker, "global_te", fake_te)
     worker = pull_connector.MooncakeConnectorWorker.__new__(pull_connector.MooncakeConnectorWorker)
     worker.engine_id = "engine-test"
@@ -385,7 +432,12 @@ def test_pull_rollback_runs_after_threads_stop(monkeypatch):
 def test_layerwise_rollback_runs_after_threads_stop(monkeypatch):
     events: list[str] = []
     fake_te = MagicMock()
-    fake_te.release_buffers.side_effect = lambda regions: events.append("unregister") or []
+
+    def release_buffers(regions):
+        events.append("unregister")
+        return []
+
+    fake_te.release_buffers.side_effect = release_buffers
     monkeypatch.setattr(layerwise_worker, "global_te", fake_te)
     worker = layerwise_connector.MooncakeLayerwiseConnectorWorker.__new__(
         layerwise_connector.MooncakeLayerwiseConnectorWorker
@@ -416,6 +468,10 @@ class _FakeCacheTensor:
 
     def data_ptr(self):
         return self._ptr
+
+    def stride(self, dim):
+        assert dim == 0
+        return 8
 
     def numel(self):
         return 8
@@ -485,6 +541,7 @@ def test_claim_kv_buffer_registration_keeps_ownership_on_repeat(monkeypatch, mod
 def test_layerwise_create_kv_buffer_failure_records_only_successful_registrations(monkeypatch):
     engine = MagicMock()
     engine.register_memory.side_effect = [0, 1]
+    engine.unregister_memory.return_value = 0
     fake_global_te = MagicMock()
     fake_global_te.release_buffers.return_value = []
     monkeypatch.setattr(layerwise_worker, "global_te", fake_global_te)
@@ -518,7 +575,12 @@ def test_layerwise_post_registration_failure_rolls_back_and_shuts_down(monkeypat
     fake_global_te = MagicMock()
     fake_global_te.release_buffers.return_value = []
     fake_global_te.register_buffer.return_value = [(0x1000, 16), (0x2000, 32)]
-    fake_global_te.release_buffers.side_effect = lambda regions: events.append("unregister") or []
+
+    def release_buffers(regions):
+        events.append("unregister")
+        return []
+
+    fake_global_te.release_buffers.side_effect = release_buffers
     monkeypatch.setattr(layerwise_worker, "global_te", fake_global_te)
     # The shared startup claim lives in base/worker.py and reads that module's
     # global_te; the rollback still uses the layerwise worker module.
@@ -674,3 +736,34 @@ def test_layerwise_recv_thread_decode_error_is_not_fatal(monkeypatch):
     assert thread._stop_event.is_set()
     assert sock.poll_calls == 2
     assert thread.fatal_error is None
+
+
+@pytest.mark.parametrize(
+    "worker_factory,module", [(_make_pull_worker, pull_worker), (_make_layerwise_worker, layerwise_worker)]
+)
+def test_live_transfer_thread_prevents_native_registration_rollback(monkeypatch, worker_factory, module):
+    worker = worker_factory()
+    worker.shutdown = types.MethodType(base_worker.MooncakeConnectorWorkerBase.shutdown, worker)
+    worker._shutdown_complete = False
+    worker._shutdown_lock = threading.Lock()
+    worker.engine_id = "engine-test"
+    worker.engine = MagicMock()
+    worker._registered_kv_buffers = [(0x1000, 16)]
+    worker._registered_engine_buffers = [0x2000]
+    thread = MagicMock(fatal_error=None)
+    thread.is_alive.return_value = True
+    worker._transfer_threads = lambda: (thread, None)
+    worker._close_shutdown_resources = MagicMock()
+    fake_global_te = MagicMock()
+    monkeypatch.setattr(module, "global_te", fake_global_te)
+
+    worker.shutdown()
+    worker._rollback_registration()
+
+    thread.stop.assert_called_once_with()
+    thread.join.assert_called_once()
+    worker._close_shutdown_resources.assert_not_called()
+    fake_global_te.release_buffers.assert_not_called()
+    worker.engine.unregister_memory.assert_not_called()
+    assert worker._registered_kv_buffers == [(0x1000, 16)]
+    assert worker._registered_engine_buffers == [0x2000]

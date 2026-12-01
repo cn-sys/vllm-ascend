@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Layerwise mooncake V1 worker.
 
-The class used to live inside mooncake_layerwise_connector. The shutdown and
-startup-readiness scaffold moved to mooncake_v1/base/worker.py; the class
-keeps every other method verbatim and imports the package modules directly
-instead of going through the entry module.
+Owns cache registration, layerwise staging, and peer metadata. Shared startup
+readiness and shutdown handling live in mooncake_v1/base/worker.py.
 """
 
 import copy
@@ -240,8 +238,9 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
         process-wide transfer engine registration is released only if this
         startup made it. Normal shutdown does not unregister.
         """
+        if not self._can_rollback_registration():
+            return
         engine_buffers = list(getattr(self, "_registered_engine_buffers", None) or [])
-        self._registered_engine_buffers = []
         for ptr in reversed(engine_buffers):
             try:
                 ret_value = self.engine.unregister_memory(ptr)
@@ -251,6 +250,8 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
                         ptr,
                         ret_value,
                     )
+                else:
+                    self._registered_engine_buffers.remove(ptr)
             except Exception as error:
                 logger.warning(
                     "Failed to unregister mooncake engine buffer on rollback. ptr=%s. error=%s. ",
@@ -431,6 +432,7 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
                 single_layer_meta.tensor_group_idx.append(layer_kv_group_id)
                 single_layer_meta.kv_caches_base_addr.append(single_kv_cache.data_ptr())
                 single_layer_meta.block_len.append(single_kv_cache.element_size() * math.prod(block_shape))
+                single_layer_meta.block_stride.append(single_kv_cache.stride(0) * single_kv_cache.element_size())
                 single_layer_meta.block_size_scale.append(block_size_scale)
                 self.kernel_block_size_scale[layer2group_ids[layer_name]] = block_size_scale
                 if single_kv_cache.data_ptr() not in ptrs and not self.use_attn_mamba_hybrid:

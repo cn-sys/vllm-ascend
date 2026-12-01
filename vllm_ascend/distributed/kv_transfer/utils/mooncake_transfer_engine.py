@@ -87,6 +87,7 @@ class GlobalTE:
                 continue
             try:
                 if ptr not in self._unregistered_ptrs:
+                    assert self.transfer_engine is not None, "Transfer engine must be initialized"
                     ret_value = self.transfer_engine.unregister_memory(ptr)
                     if ret_value != 0:
                         raise RuntimeError(f"ret_value={ret_value}")

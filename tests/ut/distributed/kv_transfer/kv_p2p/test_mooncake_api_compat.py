@@ -3,8 +3,8 @@
 
 The two entry modules must keep re-exporting the exact objects that live in the
 mooncake_v1 package: entry attributes are aliases, never wrappers, so
-isinstance/type checks and test patches that still target the entry name keep
-hitting the real classes and functions.
+isinstance/type checks and patches to methods on exported classes retain their
+identity. Rebinding a module symbol must target its implementation module.
 """
 
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory

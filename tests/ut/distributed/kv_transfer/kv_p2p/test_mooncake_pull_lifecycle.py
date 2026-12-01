@@ -97,10 +97,11 @@ def test_worker_shutdown_tolerates_resource_failures():
     worker = _make_worker(recv_thread, send_thread)
     worker.shutdown()  # best-effort: exceptions are logged, never raised
 
-    # A failure in one step does not stop the remaining steps, or the retry-safe flag.
+    # Still try joining every thread, but do not close resources that may be in use.
     assert send_thread.join.call_count == 1
-    assert recv_thread.executor.shutdown.call_count == 1
-    assert recv_thread.remote_socket_pool.close.call_count == 1
+    recv_thread.executor.shutdown.assert_not_called()
+    recv_thread.remote_socket_pool.close.assert_not_called()
+    assert worker._startup_rollback_unsafe is True
     assert worker._shutdown_complete is True
 
 
@@ -134,7 +135,8 @@ def test_worker_shutdown_bounds_hanging_recv_executor(monkeypatch):
     assert recv_thread.executor.shutdown.call_count == 1
     assert any("did not shut down" in str(item.args[0]) for item in warning.call_args_list)
     assert worker._shutdown_complete is True
-    recv_thread.remote_socket_pool.close.assert_called_once_with()
+    recv_thread.remote_socket_pool.close.assert_not_called()
+    assert worker._startup_rollback_unsafe is True
 
 
 def test_connector_shutdown_delegates_and_is_idempotent():

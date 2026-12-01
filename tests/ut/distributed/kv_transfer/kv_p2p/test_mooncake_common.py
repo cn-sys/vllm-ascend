@@ -7,6 +7,7 @@ msgspec wire field order/defaults of the exchanged metadata structures.
 
 import sys
 import time
+from dataclasses import dataclass
 
 import msgspec
 from vllm import envs
@@ -32,7 +33,7 @@ PULL_AGENT_METADATA_FIELDS = (
 )
 PULL_AGENT_METADATA_DEFAULT_FIELDS = ("local_ip", "handshake_port")
 LAYERWISE_AGENT_METADATA_FIELDS = ("te_rpc_port", "layer_metadata")
-LAYER_METADATA_FIELDS = ("tensor_group_idx", "kv_caches_base_addr", "block_len", "block_size_scale")
+LAYER_METADATA_FIELDS = ("tensor_group_idx", "kv_caches_base_addr", "block_len", "block_size_scale", "block_stride")
 
 
 def _same_definition(left, right):
@@ -62,7 +63,7 @@ def test_legacy_import_surface():
     assert _same_definition(layerwise_connector.MooncakeAgentMetadata, protocol.LayerwiseAgentMetadata)
 
 
-def test_agent_metadata_wire_fields_unchanged():
+def test_agent_metadata_preserves_fields_and_adds_optional_stride():
     assert protocol.PullAgentMetadata.__struct_fields__ == PULL_AGENT_METADATA_FIELDS
     assert protocol.LayerwiseAgentMetadata.__struct_fields__ == LAYERWISE_AGENT_METADATA_FIELDS
 
@@ -133,3 +134,22 @@ def test_tracker_behavior_unchanged():
     task_tracker.add_req_to_process("req-not-transferred")
     task_tracker.add_not_transfer_request("req-not-transferred")
     assert task_tracker.get_and_clear_finished_requests() == {"req-not-transferred"}
+
+
+def test_layerwise_stride_metadata_decodes_legacy_peers():
+    old_layer = {"tensor_group_idx": [0], "kv_caches_base_addr": [1024], "block_len": [64], "block_size_scale": [1]}
+    wire = msgspec.msgpack.encode({"te_rpc_port": 9090, "layer_metadata": {"layer": old_layer}})
+    decoded = msgspec.msgpack.decode(wire, type=protocol.LayerwiseAgentMetadata)
+    assert decoded.layer_metadata["layer"].block_stride == []
+
+    @dataclass
+    class LegacyLayerMetadata:
+        tensor_group_idx: list[int]
+        kv_caches_base_addr: list[int]
+        block_len: list[int]
+        block_size_scale: list[int]
+
+    new_layer = protocol.LayerMetadata(**old_layer, block_stride=[128])
+    legacy = msgspec.msgpack.decode(msgspec.msgpack.encode(new_layer), type=LegacyLayerMetadata)
+    assert legacy.block_len == [64]
+    assert legacy.kv_caches_base_addr == [1024]

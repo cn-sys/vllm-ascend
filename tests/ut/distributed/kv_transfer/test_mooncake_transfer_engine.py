@@ -168,7 +168,7 @@ class TestGlobalTE(unittest.TestCase):
             global_te.register_buffer([100], [64])
         engine.register_memory.assert_called_once_with(100, 64)
 
-    def test_register_buffer_reports_whether_it_registered(self):
+    def test_register_buffer_returns_only_new_regions(self):
         global_te = self.global_te_cls()
         global_te.transfer_engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
         global_te.transfer_engine.register_memory.return_value = 0
@@ -183,6 +183,35 @@ class TestGlobalTE(unittest.TestCase):
         self.assertEqual(global_te.register_buffer([0x1000, 0x2000], [128, 256]), [])
         self.assertEqual(global_te.transfer_engine.register_memory.call_count, 2)
         self.assertEqual(global_te.registered_buffers, [(0x1000, 128), (0x2000, 256)])
+
+    def test_later_registration_and_release_preserve_existing_regions(self):
+        global_te = self.global_te_cls()
+        engine = MagicMock()
+        global_te.transfer_engine = engine
+        engine.register_memory.return_value = engine.unregister_memory.return_value = 0
+        first = global_te.register_buffer([0x1000], [128])
+        later = global_te.register_buffer([0x1000, 0x2000, 0x2000], [128, 256, 256])
+
+        self.assertEqual(first, [(0x1000, 128)])
+        self.assertEqual(later, [(0x2000, 256)])
+        self.assertEqual(engine.register_memory.call_args_list, [call(0x1000, 128), call(0x2000, 256)])
+        self.assertEqual(global_te.release_buffers(later), [])
+        self.assertEqual(global_te.registered_buffers, first)
+        engine.unregister_memory.assert_called_once_with(0x2000)
+
+    def test_registration_exception_rolls_back_only_new_regions(self):
+        global_te = self.global_te_cls()
+        engine = MagicMock()
+        global_te.transfer_engine = engine
+        engine.register_memory.return_value = engine.unregister_memory.return_value = 0
+        first = global_te.register_buffer([0x1000], [128])
+        engine.register_memory.side_effect = [0, RuntimeError("native register failed")]
+
+        with self.assertRaisesRegex(RuntimeError, "native register failed"):
+            global_te.register_buffer([0x1000, 0x2000, 0x3000], [128, 256, 512])
+
+        self.assertEqual(global_te.registered_buffers, first)
+        engine.unregister_memory.assert_called_once_with(0x2000)
 
     def test_partial_registration_failure_rolls_back_registered_buffers(self):
         global_te = self.global_te_cls()

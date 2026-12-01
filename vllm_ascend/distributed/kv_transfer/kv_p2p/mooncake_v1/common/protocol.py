@@ -4,12 +4,12 @@
 The pull connector (``mooncake_connector``) and the layerwise connector
 (``mooncake_layerwise_connector``) exchange these message types and metadata
 structures over ZMQ. The field names, field order and default values are part
-of the wire format and must not change: new code has to stay compatible with
-peers running the old definitions. This module intentionally depends only on
+of the wire format. Optional additions must decode older metadata using safe
+defaults. This module intentionally depends only on
 the standard library and ``msgspec``.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypedDict
 
 import msgspec
@@ -48,6 +48,8 @@ class LayerMetadata:
     kv_caches_base_addr: list[int]
     block_len: list[int]
     block_size_scale: list[int]
+    # Older peers describe contiguous blocks, whose stride equals block_len.
+    block_stride: list[int] = field(default_factory=list)
 
 
 class LayerwiseAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
