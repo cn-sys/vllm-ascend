@@ -1417,7 +1417,9 @@ The optional exclusive scheduler isolates ordinary text prefills longer than the
 
 The configuration opts into `precision_config.unfused_add_rms_norm` and `precision_config.canonical_sfa_indices` through `--additional-config`, and sets `ascend_compilation_config.fuse_norm_quant` to false. These precision options do not replace the current sampler or establish token parity with a previous vLLM version. See [Additional Configuration](../../user_guide/configuration/additional_config.md) for their defaults and scope.
 
-Install main with the vLLM revision in `.github/vllm-main-verified.commit`, CANN and matching custom operators as described above. Download a local `Eco-Tech/GLM-5.1-w4a8` snapshot at revision `9e6baebede169f2daee1d1d73850c3cc479c75d4` from the model source listed above. This local snapshot is required: the YAML's model name identifies the checkpoint and is not a public Hugging Face download location. Verify the downloaded revision before running; `--revision` does not validate the contents of a local directory. From the current checkout, create a configuration copy with the local model path and run the completion smoke test:
+Install main with the vLLM revision in `.github/vllm-main-verified.commit`, CANN and matching custom operators as described above. Install the test dependencies from `requirements-dev.txt` in the current environment with `python -m pip install -r requirements-dev.txt`. The asynchronous SIT launcher needs pytest, pytest-asyncio, OpenAI and ModelScope even when serving a local snapshot.
+
+Download `Eco-Tech/GLM-5.1-w4a8` at revision `9e6baebede169f2daee1d1d73850c3cc479c75d4` from ModelScope. The YAML model name identifies the checkpoint. Supply the local snapshot directory and verify its contents before running. The `--revision` argument cannot verify a local directory. From the current checkout, create a configuration copy with the local model path and run the completion smoke test.
 
 ```bash
 checkpoint=/path/to/local/GLM-5.1-w4a8
@@ -1495,8 +1497,13 @@ Keep the historical checkout separate and activate its Python environment, CANN 
 ```bash
 current_checkout=$PWD
 legacy_checkout=/path/to/vllm-ascend-25718-history
-git worktree add --detach "$legacy_checkout" 7d7cceaa1c779a5dafe6c0481f1db398f2ae6914
-# With the historical dependencies and CANN/ATB environment already activated:
+legacy_ref=7d7cceaa1c779a5dafe6c0481f1db398f2ae6914
+# A shallow checkout may lack this historical commit.
+if ! git cat-file -e "$legacy_ref^{commit}" 2>/dev/null; then
+    git fetch --no-tags --depth=1 https://github.com/vllm-project/vllm-ascend.git "$legacy_ref"
+fi
+git worktree add --detach "$legacy_checkout" "$legacy_ref"
+# Activate the historical environment with its CANN and ATB settings before building.
 python -m pip install --no-deps --no-build-isolation -e "$legacy_checkout"
 export GLM51_CHECKPOINT=/path/to/GLM-5.1-w4a8
 export ASCEND_PLUGIN_LIB_DIR="$legacy_checkout/vllm_ascend"
