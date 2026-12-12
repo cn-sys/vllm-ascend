@@ -50,12 +50,6 @@ class AscendRequestState(RequestState):
         self.num_computed_tokens_cpu: torch.Tensor = torch.from_numpy(self.num_computed_tokens_np)
 
 
-class _RequestLength:
-    def __init__(self, host: np.ndarray, device: torch.device):
-        self.np = host
-        self.gpu = torch.zeros(len(host), device=device, dtype=torch.int32)
-
-
 class AscendFusedRequestState(AscendRequestState):
     """Upload request lengths, token history and write descriptors together.
 
@@ -64,14 +58,11 @@ class AscendFusedRequestState(AscendRequestState):
     tables retain their device storage, dense-history choice and slot semantics.
     """
 
-    prompt_len: _RequestLength
-    prefill_len: _RequestLength
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._fused_tables = (self.total_len, self.all_token_ids, self.num_computed_tokens)
-        self.prompt_len = _RequestLength(self.prompt_len.np, self.device)
-        self.prefill_len = _RequestLength(self.prefill_len.np, self.device)
+        # Logits processors see the original UvaBackedTensor objects, including
+        # their CPU views. Packed writes update the initial device slots in place.
         self._lengths = (self.prompt_len, self.prefill_len)
         self._dirty_length_slots: set[int] = set()
         buffers = tuple(table.gpu for table in self._fused_tables) + tuple(length.gpu for length in self._lengths)

@@ -79,6 +79,11 @@ def test_fused_request_state_uploads_one_buffer_with_resumed_tokens(monkeypatch)
     copies.assert_not_called()
     state.add_request("new", 3, [7, 8, 9], 0, 4)
     state.add_request("resumed", 8000, [6] * 8192, 8010, 8)
+    # Custom logits processors read the CPU views before the packed upload.
+    resumed = state.req_id_to_index["resumed"]
+    assert state.prompt_len.cpu[resumed] == 8000
+    assert state.prefill_len.cpu[resumed] == 8192
+    assert state.prompt_len.dtype == state.prefill_len.dtype == torch.int32
     state.apply_staged_writes()
     assert copies.call_count == 1
     for key, prompt, tokens, computed in (("new", 3, [7, 8, 9], 0), ("resumed", 8000, [6] * 8192, 8010)):

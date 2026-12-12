@@ -2422,3 +2422,10 @@ def get_ascend_config():
     if _ASCEND_CONFIG is None or not _is_ascend_config_initialized(_ASCEND_CONFIG):
         raise RuntimeError("Ascend config is not initialized. Please call init_ascend_config first.")
     return _ASCEND_CONFIG
+
+
+def get_precision_config() -> PrecisionConfig:
+    """Standalone layers may be constructed before the engine initializes Ascend."""
+    if _ASCEND_CONFIG is None:
+        return PrecisionConfig()
+    return get_ascend_config().precision_config

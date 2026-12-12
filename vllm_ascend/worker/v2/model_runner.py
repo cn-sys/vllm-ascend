@@ -405,16 +405,22 @@ class NPUModelRunner(GPUModelRunner):
 
                 self.debugger = AclGraphDumper(dump_cfg)
         self.runtime_guard = RuntimeGuardProcessor.bind(self)
-        self._skip_incomplete_greedy_prefill = (
+        self._skip_incomplete_greedy_prefill = self._can_skip_prefill_sampling()
+        self._empty_prefill_sample: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def _can_skip_prefill_sampling(self) -> bool:
+        # All TP ranks must agree on dropping the LM head collective. Runtime
+        # Guard needs logits for detectors and may enable them via hot reload.
+        return (
             getattr(self.model_config, "architecture", None) == "GlmMoeDsaForCausalLM"
             and self.speculative_config is None
             and self.dp_size == 1
             and not self.use_pp
             and self.pcp_manager is None
-            and not parallel_config.enable_batch_sharded_sampling
+            and not self.vllm_config.parallel_config.enable_batch_sharded_sampling
             and self.debugger is None
+            and self.runtime_guard.is_fully_off()
         )
-        self._empty_prefill_sample: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:

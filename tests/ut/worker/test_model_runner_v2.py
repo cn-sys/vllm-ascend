@@ -101,6 +101,19 @@ def _make_runner(*args, **kwargs):
     return runner
 
 
+@pytest.mark.parametrize("fully_off", [True, False])
+def test_prefill_skip_requires_runtime_guard_fully_off(fully_off):
+    runner = _make_runner()
+    runner.model_config.architecture = "GlmMoeDsaForCausalLM"
+    runner.parallel_config = runner.vllm_config.parallel_config
+    runner.parallel_config.data_parallel_size = 1
+    runner.vllm_config.parallel_config.enable_batch_sharded_sampling = False
+    runner.runtime_guard = Mock()
+    runner.runtime_guard.is_fully_off.return_value = fully_off
+
+    assert runner._can_skip_prefill_sampling() is fully_off
+
+
 @pytest.mark.parametrize(
     ("end_positions", "temperatures", "logprobs", "has_grammar", "has_processor", "has_prefill", "can_skip"),
     [

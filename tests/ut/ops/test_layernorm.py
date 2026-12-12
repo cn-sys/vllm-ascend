@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -7,7 +6,7 @@ from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
-from vllm_ascend.ascend_config import PrecisionConfig
+from vllm_ascend.ascend_config import AscendConfig, PrecisionConfig
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops import layernorm as ascend_layernorm
 from vllm_ascend.ops.layernorm import (
@@ -46,11 +45,7 @@ def default_vllm_config():
     mock_config = MagicMock()
     mock_config.compilation_config.custom_ops = ["all"]
 
-    with (
-        set_current_vllm_config(mock_config),
-        patch.object(ascend_layernorm, "get_ascend_config") as ascend_config,
-    ):
-        ascend_config.return_value.precision_config = PrecisionConfig()
+    with set_current_vllm_config(mock_config), patch("vllm_ascend.ascend_config._ASCEND_CONFIG", None):
         yield mock_config
 
 
@@ -362,9 +357,8 @@ def test_ascend_rms_norm_residual_uses_fused_op_when_custom_ops_enabled(
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_RMSNorm_unfused_residual_returns_sum_and_keeps_loaded_bias(default_vllm_config, monkeypatch, with_bias):
     monkeypatch.setattr(
-        ascend_layernorm,
-        "get_ascend_config",
-        lambda: SimpleNamespace(precision_config=PrecisionConfig(unfused_add_rms_norm=True)),
+        "vllm_ascend.ascend_config._ASCEND_CONFIG",
+        AscendConfig(sparse_kv_offload_config=None, precision_config=PrecisionConfig(unfused_add_rms_norm=True)),
     )
     default_vllm_config.quant_config.quant_description = {"model.layers.0.input_layernorm.bias": "W8A8"}
     layer = ascend_layernorm.AscendRMSNorm(hidden_size=8, eps=1e-5)
