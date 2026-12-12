@@ -473,9 +473,14 @@ class NPUModelRunner(GPUModelRunner):
                     # Ascend's verified GEMM input rank and the new 2D logits.
                     classifier.__class__ = type("ClassifierWithReshape", (ClassifierWithReshape, type(classifier)), {})
 
-        if isinstance(getattr(self, "req_states", None), AscendFusedRequestState):
-            if enable_sampler_upload_reuse(self.sampler):
-                logger.info_once("Reusing unchanged sampler uploads for GLM request state.")
+        # A sleep-mode weights discard can remap the sampler's device buffers
+        # without changing their CPU mirrors. Always re-upload in that mode.
+        if (
+            isinstance(getattr(self, "req_states", None), AscendFusedRequestState)
+            and not self.model_config.enable_sleep_mode
+            and enable_sampler_upload_reuse(self.sampler)
+        ):
+            logger.info_once("Reusing unchanged sampler uploads for GLM request state.")
 
         expert_offload.initialize(self)
 

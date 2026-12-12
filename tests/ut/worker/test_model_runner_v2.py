@@ -47,6 +47,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
+from vllm_ascend.worker.v2.states import AscendFusedRequestState
 from vllm_ascend.worker.v2.utils import C8KVBlockZeroer, C8VScaleCacheEntry
 
 
@@ -987,6 +988,25 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights,
         "parent_load",
         "join_nz",
     ] + (["prepare_verify"] if with_kda else [])
+
+
+@pytest.mark.parametrize("sleep_mode", [True, False])
+def test_load_model_reuses_sampler_uploads_only_with_persistent_device_memory(sleep_mode):
+    runner = _make_dump_runner(None)
+    runner.req_states = Mock(spec=AscendFusedRequestState)
+    runner.model_config.enable_sleep_mode = sleep_mode
+    runner.sampler = Mock()
+
+    with (
+        patch.object(GPUModelRunner, "load_model"),
+        patch("vllm_ascend.worker.v2.model_runner.enable_sampler_upload_reuse") as reuse,
+    ):
+        runner.load_model()
+
+    if sleep_mode:
+        reuse.assert_not_called()
+    else:
+        reuse.assert_called_once_with(runner.sampler)
 
 
 def test_load_model_skips_dump_in_eager_mode():
