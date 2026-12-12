@@ -135,14 +135,41 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
             self._owner = None
             self._ordinary = None
 
+    def _decode_finished(self, request: Request) -> bool:
+        # A final async output can still occupy a slot while another request
+        # needs prefill. Use the native limit check when it is available.
+        if not request.num_output_placeholders:
+            return False
+        if hasattr(AsyncScheduler, "_needs_no_more_steps"):
+            return self._needs_no_more_steps(request)
+        # vLLM 0.34 keeps this condition inline in Scheduler.schedule().
+        return request.num_computed_tokens + 2 - request.num_output_placeholders >= (
+            request.num_prompt_tokens + request.max_tokens
+        )
+
+    def _prefills_deferred(self, throttle: bool) -> bool:
+        # Follow upstream's cadence before reserving a turn. vLLM 0.34
+        # applies the local interval here, newer engines pass it as throttle.
+        hold = getattr(self, "prefill_hold", None)
+        if hold is not None:
+            return hold.hold
+        interval = getattr(self, "local_prefill_interval", 1)
+        if interval > 1 and self.num_executed_steps + 1 - self.last_prefill_step < interval:
+            throttle = True
+        return throttle and not self.prefill_capacity_bound
+
     def _schedule_exclusive(self, throttle_prefills: bool) -> SchedulerOutput:
+        if self._prefills_deferred(throttle_prefills) and any(not r.is_prefill_chunk for r in self.running):
+            self._previous_was_long = False
+            return super().schedule(throttle_prefills=throttle_prefills)
         waiting = self._waiting_candidates()
         long_prefills = [r for r in self.running if self._is_long_prefill(r)]
         num_running_long = len(long_prefills)
         if waiting and self._is_long_prefill(waiting[0]):
             long_prefills.append(waiting[0])
         self._last_long_turn = {r: self._last_long_turn.get(r, self.current_step) for r in long_prefills}
-        ordinary = [r for r in self.running if not self._is_long_prefill(r)]
+        ordinary = [r for r in self.running if not self._is_long_prefill(r) and not self._decode_finished(r)]
+        has_running_ordinary = bool(ordinary)
         ordinary.extend(takewhile(lambda r: not self._is_long_prefill(r), waiting))
         # A new long can enter only at the first ready position. Leave queue
         # mutation and blocked-request skip/requeue ordering to the native scan.
@@ -153,7 +180,7 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
         if waiting and self.running:
             # Only probe if the selected turn would exclude every running
             # request. A rejected FCFS head must not force an idle forward.
-            waiting_turn = owner is waiting[0] or (owner is None and num_running_long == len(self.running))
+            waiting_turn = owner is waiting[0] or (owner is None and not has_running_ordinary)
             if waiting_turn and not self._waiting_head_fits(waiting[0]):
                 owner = min(long_prefills[:num_running_long], key=turn_order, default=None)
         self._owner = owner

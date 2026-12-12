@@ -34,6 +34,7 @@ class SchedulingRequest:
     use_structured_output: bool = False
     resumable: bool = False
     pooling_params: object | None = None
+    num_output_placeholders: int = 0
 
 
 def make_scheduler(running):
@@ -163,8 +164,8 @@ def native_scheduler(tmp_path, request):
     )
 
 
-def native_request(request_id, num_tokens=4, *, resumable=False, grammar_future=None):
-    sampling_params = SamplingParams(max_tokens=128, stop_token_ids=[7])
+def native_request(request_id, num_tokens=4, *, max_tokens=128, resumable=False, grammar_future=None):
+    sampling_params = SamplingParams(max_tokens=max_tokens, stop_token_ids=[7])
     if grammar_future is not None:
         sampling_params.structured_outputs = StructuredOutputsParams(choice=["yes", "no"])
     request = Request(
@@ -440,6 +441,41 @@ def test_streaming_head_admission_counts_held_blocks(native_scheduler, update_le
     scheduler.kv_cache_manager.watermark_blocks = watermark
     scheduler.add_request(native_request(session.request_id, update_len, resumable=True))
     assert scheduler.schedule().num_scheduled_tokens == {expected: 64}
+
+
+def test_final_inflight_output_does_not_claim_a_decode_turn(native_scheduler):
+    scheduler = native_scheduler
+    first = native_request("first", 2049, max_tokens=1)
+    scheduler.add_request(first)
+    scheduler.add_request(native_request("second", 4096))
+    # Allow up to two turns per chunk. Leave the final output in flight.
+    for _ in range(2 * 33):
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens
+        if output.num_scheduled_tokens == {"first": 1}:
+            break
+        complete_step(scheduler, output, {})
+    assert first.num_output_placeholders == 1
+    assert scheduler.schedule().num_scheduled_tokens == {"second": 64}
+
+
+def test_prefill_cadence_keeps_decode_running(native_scheduler):
+    scheduler = native_scheduler
+    # vLLM 0.34 keeps the interval in the scheduler. Newer versions pass
+    # throttle_prefills from the engine for each non-release step.
+    local_cadence = hasattr(scheduler, "local_prefill_interval")
+    if local_cadence:
+        scheduler.local_prefill_interval = 3
+        scheduler.last_prefill_step = -3
+    scheduler.add_request(native_request("short"))
+    complete_step(scheduler, scheduler.schedule(), {"short": [1]})
+    scheduler.add_request(native_request("long", 4096))
+
+    for step in range(1, 7):
+        deferred = step % 3 != 0
+        output = scheduler.schedule(throttle_prefills=deferred and not local_cadence)
+        assert output.num_scheduled_tokens == ({"short": 1} if deferred else {"long": 64})
+        complete_step(scheduler, output, {"short": [2]} if deferred else {})
 
 
 def test_exclusive_turn_leaves_ineligible_fcfs_tail_untouched(native_scheduler):
