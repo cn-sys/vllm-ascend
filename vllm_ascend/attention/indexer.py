@@ -495,12 +495,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._use_paired_rope = (
             HAS_TRITON
             and type(self) is AscendSFAIndexerBackend
+            and not self.enable_sparse_li_quant
             and self.qk_rope_head_dim > 0
             and vllm_config.model_config.dtype == torch.bfloat16
             and vllm_config.speculative_config is None
             and not self.use_pcp
             and parallel_config.decode_context_parallel_size == 1
-            and not self.enable_sparse_li_quant
             and getattr(get_model_cls(vllm_config.model_config), "supports_paired_indexer_rope", False) is True
         )
         self._use_fused_cache_store = (
