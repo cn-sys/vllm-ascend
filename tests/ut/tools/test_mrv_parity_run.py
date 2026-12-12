@@ -501,6 +501,8 @@ def test_parse_variables_rejects_a_pair_without_a_name():
 def test_matches_slug_accepts_a_stem_or_a_suffix():
     rel = f"{GLM_DIR}/deployment.yaml"
     assert parity.matches_slug(rel, "deployment")
+    assert parity.matches_slug(rel, "deployment.yaml")
+    assert parity.matches_slug(rel, "./GLM/deployment.yaml")
     assert parity.matches_slug(rel, rel)
     assert not parity.matches_slug(rel, "external-PD")
 
@@ -675,14 +677,15 @@ def test_readiness_timeout_aborts_and_kills_the_server(tmp_path):
     assert not parity.port_is_open(port)
 
 
-def test_run_dry_run_on_a_fixture_writes_nothing(tmp_path, capsys):
+@pytest.mark.parametrize("slug", ["glm-fixture", "glm-fixture.yaml"])
+def test_run_dry_run_on_a_fixture_writes_nothing(tmp_path, capsys, slug):
     data = tmp_path / "data"
     assert (
         parity.main(
             [
                 "run",
                 "--configs",
-                "glm-fixture",
+                slug,
                 "--dest",
                 str(tmp_path / "dest"),
                 "--data-dir",
@@ -1330,15 +1333,24 @@ def test_rehearse_four_tokens_is_inconclusive_and_keeps_its_reports(tmp_path):
     assert (data / "compare.md").is_file() and (data / "compare.json").is_file()
 
 
-def test_commands_env_is_whitelisted(tmp_path, monkeypatch):
+def test_cli_overrides_match_dry_run_launch_and_whitelisted_evidence(tmp_path, monkeypatch, capsys):
     no_http(monkeypatch)
-    plan = make_plan(tmp_path, env={"HCCL_BUFFSIZE": "1024", "SERVER_PORT": "8080", "UNRELATED_ENV": "hidden"})
-    assert parity.execute_config(plan, make_options(tmp_path), FakeExecutor()) == 0
+    plan = make_plan(tmp_path, env={"TASK_QUEUE_ENABLE": "1", "UNRELATED_ENV": "$MISSING"})
+    options = make_options(tmp_path, variables={"TASK_QUEUE_ENABLE": "0", "UNRELATED_ENV": "hidden"})
+    executor = FakeExecutor()
+    assert parity.execute_config(plan, replace(options, dry_run=True), executor) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert parity.execute_config(plan, options, executor) == 0
     manifest = read_manifest(plan)
+    for entry, actual in zip(preview["backends"], executor.launch_envs, strict=True):
+        assert entry["env_overrides"]["TASK_QUEUE_ENABLE"] == actual["TASK_QUEUE_ENABLE"] == "0"
+        assert entry["env_overrides"]["UNRELATED_ENV"] == actual["UNRELATED_ENV"] == "hidden"
+        assert manifest["backends"][entry["backend"]]["child_env_subset"]["TASK_QUEUE_ENABLE"] == "0"
     for record in manifest["commands"]:
-        assert set(record["env"]) <= set(parity.CHILD_ENV_KEYS), record["stage"]
-    assert all("UNRELATED_ENV" not in record["env"] for record in manifest["commands"])
-    assert manifest["backends"]["mrv1"]["child_env_subset"]["HCCL_BUFFSIZE"] == "1024"
+        assert set(record["env"]) <= set(parity.CHILD_ENV_KEYS)
+        if record["backend"]:
+            assert record["env"]["TASK_QUEUE_ENABLE"] == "0"
+    assert "hidden" not in json.dumps(manifest)
 
 
 def test_old_report_is_archived_and_never_accepted(tmp_path, monkeypatch, capsys):

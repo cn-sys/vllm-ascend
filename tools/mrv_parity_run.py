@@ -149,6 +149,12 @@ CHILD_ENV_KEYS = (
     "ATB_MATMUL_SHUFFLE_K_ENABLE",
     "ATB_LLM_LCOC_ENABLE",
     "OMP_NUM_THREADS",
+    "TASK_QUEUE_ENABLE",
+    "PYTORCH_NPU_ALLOC_CONF",
+    "TORCH_DEVICE_BACKEND_AUTOLOAD",
+    "PYTHONHASHSEED",
+    "HF_HUB_OFFLINE",
+    "VLLM_WORKER_MULTIPROC_METHOD",
 )
 REQUIRED_IDENTITY_FIELDS = ("model_revision", "cann_version", "torch_version", "torch_npu_version")
 IDENTITY_FIELDS = (*REQUIRED_IDENTITY_FIELDS, "image_tag", "hardware", "graph_mode")
@@ -1087,7 +1093,10 @@ def execute_backend(
     variables = dict(options.variables)
     variables.update(base_variables(run.port, run.backend))
     variables["CONFIG"] = str(plan.copies[run.backend])
-    resolver = VariableResolver(variables, plan.env, os.environ)
+    # Apply CLI overrides before resolving the YAML values so that an
+    # overridden placeholder cannot block an otherwise runnable plan.
+    config_env = {key: value for key, value in plan.env.items() if key not in options.variables}
+    resolver = VariableResolver(variables, config_env, os.environ)
     problems: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
 
@@ -1124,10 +1133,10 @@ def execute_backend(
     rendered_env, env_problems = resolver.render_all_env()
     for name, entries in env_problems.items():
         record(entries, f"env:{name}")
-    overrides = {name: rendered_env.get(name, plan.env[name]) for name in plan.env}
-    # --var values reach the child through os.environ below; the whitelisted ones
-    # are part of what the manifest has to prove about the server environment.
-    overrides.update({name: value for name, value in options.variables.items() if name in CHILD_ENV_KEYS})
+    overrides = {**plan.env, **rendered_env}
+    overrides.update(
+        (key, value) for key, value in options.variables.items() if key in plan.env or key in CHILD_ENV_KEYS
+    )
     overrides[RUNNER_ENV] = BACKEND_VALUES[run.backend]
     overrides["SERVER_PORT"] = str(run.port)
     if options.repo_root is not None and plan.run_mode == "real":
@@ -1532,14 +1541,19 @@ def plan_argv(options: Options, slugs: list[str] | None = None) -> list[str]:
     if options.dry_run:
         argv.append("--print-only")
     if slugs and len(slugs) == 1:
-        slug = slugs[0]
-        argv += ["--only", slug if slug.endswith(".yaml") else slug + ".yaml"]
+        argv += ["--only", config_filename(slugs[0])]
     return argv
 
 
+def config_filename(slug: str) -> str:
+    """Use the same YAML suffix and relative path for planning and lookup."""
+    return Path(slug.removesuffix(".yaml") + ".yaml").as_posix()
+
+
 def matches_slug(path: str, slug: str) -> bool:
-    """Whether a plan entry belongs to the ``--configs`` slug."""
-    return Path(path).stem == slug or path == slug or path.endswith("/" + slug + ".yaml")
+    """Match the same exact path or suffix as mrv_dual_run plan --only."""
+    name = config_filename(slug)
+    return path == name or path.endswith("/" + name)
 
 
 def load_plans(
@@ -1562,9 +1576,12 @@ def load_plans(
     plans: list[ConfigPlan] = []
     problems: list[str] = []
     for index, slug in enumerate(slugs):
-        entry = next((item for item in payload["configs"] if matches_slug(item["path"], slug)), None)
-        if entry is None:
+        matches = [item for item in payload["configs"] if matches_slug(item["path"], slug)]
+        if len(matches) > 1:
+            raise InputError(f"{slug!r} matches multiple GLM configs, specify a longer path")
+        if not matches:
             raise InputError(f"{slug!r} is not one of the pinned GLM configs the planner found")
+        entry = matches[0]
         commands: dict[str, str] = {}
         copies: dict[str, Path] = {}
         models: set[str] = set()
