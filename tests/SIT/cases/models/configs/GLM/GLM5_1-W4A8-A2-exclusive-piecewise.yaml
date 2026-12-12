@@ -23,6 +23,8 @@ env_common: &env_common
 test_cases:
   - name: GLM-5.1-W4A8-A2-exclusive-piecewise
     model: Eco-Tech/GLM-5.1-w4a8
+    # Give the outer health check the same budget as the engine.
+    max_wait_seconds: 5400
     envs:
       <<: *env_common
     server_cmd:
