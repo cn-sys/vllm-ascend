@@ -85,8 +85,6 @@ class AscendFusedRequestState(AscendRequestState):
         self._dirty_length_slots.add(self.req_id_to_index[req_id])
 
     def apply_staged_writes(self) -> None:
-        from vllm.v1.worker.gpu.buffer_utils import _WRITE_BLOCK_SIZE, _apply_write_kernel, _num_write_chunks
-
         groups, indices, starts, chunks = [], [], [], []
         ends: list[int] = []
         content_size = 0
@@ -111,6 +109,16 @@ class AscendFusedRequestState(AscendRequestState):
         if not groups:
             return
 
+        self._upload_writes((groups, indices, starts, ends), chunks, max_len)
+        for table in self._fused_tables:
+            table.clear_staged_writes()
+        self._dirty_length_slots.clear()
+
+    def _upload_writes(self, columns: tuple[list[int], ...], chunks: list, max_len: int) -> None:
+        """Pack the four descriptor columns and payload for each bounded kernel launch."""
+        from vllm.v1.worker.gpu.buffer_utils import _WRITE_BLOCK_SIZE, _apply_write_kernel, _num_write_chunks
+
+        ends = columns[-1]
         # Admission can stage the entire prompt even with chunked prefill.
         # Limit the flattened grid, rebasing cumulative lengths per launch.
         blocks = _num_write_chunks(max_len)
@@ -118,12 +126,11 @@ class AscendFusedRequestState(AscendRequestState):
         if not rows_per_launch:
             raise ValueError(f"A single staged write requires {blocks} Triton blocks")
         flat = None
-        if len(groups) > rows_per_launch:
+        if len(ends) > rows_per_launch:
             flat = np.concatenate(chunks, dtype=np.int32, casting="unsafe")
         offset = 0
-        for first in range(0, len(groups), rows_per_launch):
-            stop = min(first + rows_per_launch, len(groups))
-            rows = slice(first, stop)
+        for first in range(0, len(ends), rows_per_launch):
+            stop = min(first + rows_per_launch, len(ends))
             count = stop - first
             # Keep all four descriptor views and the payload 16-byte aligned.
             stride = ((count + 3) // 4) * 4
@@ -131,7 +138,7 @@ class AscendFusedRequestState(AscendRequestState):
             end = ends[stop - 1]
             host = np.zeros(payload_start + end - offset, dtype=np.int32)
             descriptors = host[:payload_start].reshape(4, stride)
-            descriptors[:, :count] = (groups[rows], indices[rows], starts[rows], ends[rows])
+            descriptors[:, :count] = columns if flat is None else [col[first:stop] for col in columns]
             if flat is None:
                 np.concatenate(chunks, out=host[payload_start:], casting="unsafe")
             else:
@@ -151,6 +158,3 @@ class AscendFusedRequestState(AscendRequestState):
                 BLOCK_SIZE=_WRITE_BLOCK_SIZE,
                 MULTI_GROUP=True,
             )
-        for table in self._fused_tables:
-            table.clear_staged_writes()
-        self._dirty_length_slots.clear()

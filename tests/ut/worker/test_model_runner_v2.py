@@ -119,20 +119,20 @@ def test_prefill_skip_requires_runtime_guard_fully_off(fully_off):
 
 
 @pytest.mark.parametrize(
-    ("end_positions", "temperatures", "logprobs", "has_grammar", "has_processor", "has_prefill", "can_skip"),
+    ("end_positions", "temperatures", "logprobs", "has_grammar", "processor", "has_prefill", "can_skip"),
     [
-        ([64, 96], [0.0, 0.0], None, False, False, True, True),
-        ([64, 128], [0.0, 0.0], None, False, False, True, False),
-        ([64, 96], [0.0, 0.8], None, False, False, True, False),
-        ([64, 96], [0.0, 0.0], (1, 0), False, False, True, False),
-        ([64, 96], [0.0, 0.0], None, True, False, True, False),
-        ([64, 96], [0.0, 0.0], None, False, True, True, False),
+        ([64, 96], [0.0, 0.0], None, False, None, True, True),
+        ([64, 128], [0.0, 0.0], None, False, None, True, False),
+        ([64, 96], [0.0, 0.8], None, False, None, True, False),
+        ([64, 96], [0.0, 0.0], (1, 0), False, None, True, False),
+        ([64, 96], [0.0, 0.0], None, True, None, True, False),
+        ([64, 96], [0.0, 0.0], None, False, "builtin", True, False),
         ([64, 96], [0.0, 0.0], None, False, "custom", True, False),
-        ([128, 128], [0.0, 0.0], None, False, False, False, False),
+        ([128, 128], [0.0, 0.0], None, False, None, False, False),
     ],
 )
 def test_incomplete_greedy_prefill_returns_no_sampled_tokens(
-    monkeypatch, end_positions, temperatures, logprobs, has_grammar, has_processor, has_prefill, can_skip
+    monkeypatch, end_positions, temperatures, logprobs, has_grammar, processor, has_prefill, can_skip
 ):
     runner = _make_runner()
     runner._skip_incomplete_greedy_prefill = True
@@ -144,10 +144,10 @@ def test_incomplete_greedy_prefill_returns_no_sampled_tokens(
     runner.sampler.return_sampling_mask = False
     runner.sampler.trace_replay_state = None
     runner.sampler.logits_processors = [cls.__new__(cls) for cls in (LogitBiasState, PenaltiesState, BadWordsState)]
-    if has_processor == "custom":
+    if processor == "custom":
         # This rank reports no active processor, but another rank may need logits.
         runner.sampler.logits_processors.append(Mock())
-    runner.sampler.needs_logits_processing = np.array([False, has_processor is True])
+    runner.sampler.needs_logits_processing = np.array([False, processor == "builtin"])
     runner.sampler.get_logprobs_dims = Mock(return_value=logprobs)
     runner.sampler.sampling_states = SimpleNamespace(temperature=SimpleNamespace(np=np.array(temperatures)))
     batch = SimpleNamespace(

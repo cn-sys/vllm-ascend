@@ -38,7 +38,8 @@ def test_request_state_preserves_dense_history_option(dense):
     assert counts[0] == 7
 
 
-def test_fused_request_state_uploads_one_buffer_with_resumed_tokens(monkeypatch):
+@pytest.fixture
+def fused_state_factory(monkeypatch):
     from vllm.v1.worker.gpu import buffer_utils
 
     class HostBuffer:
@@ -74,9 +75,18 @@ def test_fused_request_state_uploads_one_buffer_with_resumed_tokens(monkeypatch)
             return execute
 
     monkeypatch.setattr(buffer_utils, "_apply_write_kernel", ApplyWrites())
-    state = AscendFusedRequestState(4, 8192, 64, 0, 128, torch.device("cpu"))
-    targets = (state.total_len, state.all_token_ids, state.num_computed_tokens, state.prompt_len, state.prefill_len)
-    buffers.update((item.gpu.data_ptr(), item.gpu) for item in targets)
+
+    def make_state(max_reqs, max_length, budget):
+        state = AscendFusedRequestState(max_reqs, max_length, budget, 0, 128, torch.device("cpu"))
+        targets = (state.total_len, state.all_token_ids, state.num_computed_tokens, state.prompt_len, state.prefill_len)
+        buffers.update((item.gpu.data_ptr(), item.gpu) for item in targets)
+        return state, copies
+
+    return make_state
+
+
+def test_fused_request_state_uploads_one_buffer_with_resumed_tokens(fused_state_factory):
+    state, copies = fused_state_factory(4, 8192, 64)
     state.apply_staged_writes()
     copies.assert_not_called()
     state.add_request("new", 3, [7, 8, 9], 0, 4)
@@ -115,15 +125,14 @@ def test_fused_request_state_uploads_one_buffer_with_resumed_tokens(monkeypatch)
     assert copies.call_count == 3
     assert all(not table._staged_chunks() for table in state._fused_tables)
 
+
+def test_fused_upload_splits_oversized_grids_and_rebases_payload(fused_state_factory):
     # 5 x 256 descriptors and one 64-block prompt exceed a flat 65535 grid.
     # Force an unaligned payload boundary between the two launches.
-    state = AscendFusedRequestState(256, 65537, 8192, 0, 128, torch.device("cpu"))
-    targets = (state.total_len, state.all_token_ids, state.num_computed_tokens, state.prompt_len, state.prefill_len)
-    buffers.update((item.gpu.data_ptr(), item.gpu) for item in targets)
+    state, copies = fused_state_factory(256, 65537, 8192)
     for i in range(255):
         state.add_request(str(i), 1, [i % 128], 0, 1)
     state.add_request("long", 65536, [37] * 65536, 0, 1)
-    copies.reset_mock()
     state.apply_staged_writes()
     assert copies.call_count == 2
     idx = state.req_id_to_index["long"]

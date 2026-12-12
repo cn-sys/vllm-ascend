@@ -127,14 +127,6 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
                 return FCFSRequestQueue()
         return queue
 
-    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
-        try:
-            return self._schedule_exclusive(throttle_prefills)
-        finally:
-            self._waiting_readiness.clear()
-            self._owner = None
-            self._ordinary = None
-
     def _decode_finished(self, request: Request) -> bool:
         # A final async output can still occupy a slot while another request
         # needs prefill. Use the native limit check when it is available.
@@ -158,24 +150,30 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
             throttle = True
         return throttle and not self.prefill_capacity_bound
 
-    def _schedule_exclusive(self, throttle_prefills: bool) -> SchedulerOutput:
-        if self._prefills_deferred(throttle_prefills) and any(not r.is_prefill_chunk for r in self.running):
-            return super().schedule(throttle_prefills=throttle_prefills)
+    def _select_turn(self) -> None:
+        """Choose the requests eligible for this step without mutating upstream queues."""
         waiting = self._waiting_candidates()
-        long_prefills = [r for r in self.running if self._is_long_prefill(r)]
-        num_running_long = len(long_prefills)
-        if waiting and self._is_long_prefill(waiting[0]):
-            long_prefills.append(waiting[0])
-        self._last_long_turn = {r: self._last_long_turn.get(r, self.current_step) for r in long_prefills}
-        ordinary = [r for r in self.running if not self._is_long_prefill(r) and not self._decode_finished(r)]
+        running_long: list[Request] = []
+        ordinary: set[Request] = set()
+        for request in self.running:
+            if self._is_long_prefill(request):
+                running_long.append(request)
+            elif not self._decode_finished(request):
+                ordinary.add(request)
         num_running_ordinary = len(ordinary)
-        ordinary.extend(takewhile(lambda r: not self._is_long_prefill(r), waiting))
-        # A new long can enter only at the first ready position. Leave queue
-        # mutation and blocked-request skip/requeue ordering to the native scan.
+
+        # A new long request can enter only at the first ready position.
+        long_prefills = running_long
+        if waiting and self._is_long_prefill(waiting[0]):
+            long_prefills = [*running_long, waiting[0]]
+        else:
+            ordinary.update(takewhile(lambda r: not self._is_long_prefill(r), waiting))
+
+        self._last_long_turn = {r: self._last_long_turn.get(r, self.current_step) for r in long_prefills}
         turn_order = self._last_long_turn.__getitem__
         owner = None
-        # Throttled decode steps pay the decode turn, but a short prefill
-        # still needs its next eligible turn, including a queued FCFS head.
+        # Decode-only steps can satisfy a decode turn. Short prefills still
+        # need the next eligible step, including a queued FCFS head.
         decode_due = self._last_exclusive_step == self.current_step and num_running_ordinary > 0
         short_due = self._last_exclusive_step is not None and (
             len(ordinary) > num_running_ordinary or any(r.is_prefill_chunk for r in ordinary)
@@ -187,20 +185,29 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
             # request. A rejected FCFS head must not force an idle forward.
             waiting_turn = owner is waiting[0] or (owner is None and not num_running_ordinary)
             if waiting_turn and not self._waiting_head_fits(waiting[0]):
-                owner = min(long_prefills[:num_running_long], key=turn_order, default=None)
+                owner = min(running_long, key=turn_order, default=None)
+
         self._owner = owner
-        if owner is None and (long_prefills or len(ordinary) < len(self.running) + len(waiting)):
-            self._ordinary = set(ordinary)
+        if owner is None and len(ordinary) < len(self.running) + len(waiting):
+            self._ordinary = ordinary
+
+    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         try:
+            if self._prefills_deferred(throttle_prefills) and any(not r.is_prefill_chunk for r in self.running):
+                return super().schedule(throttle_prefills=throttle_prefills)
+            self._select_turn()
             out = super().schedule(throttle_prefills=throttle_prefills)
-            if owner is not None:
-                # Rotate even after an unsuccessful attempt, so one blocked allocation cannot monopolize turns.
-                self._last_long_turn[owner] = self.current_step
-                if set(out.num_scheduled_tokens) - {owner.request_id}:
+            if self._owner is not None:
+                # Rotate even after an unsuccessful allocation to avoid monopolizing turns.
+                self._last_long_turn[self._owner] = self.current_step
+                if set(out.num_scheduled_tokens) - {self._owner.request_id}:
                     raise RuntimeError("Unexpected co-scheduling during an isolated long prefill.")
+            self._last_exclusive_step = self.current_step if self._owner is not None else None
             return out
         finally:
-            self._last_exclusive_step = self.current_step if owner is not None else None
+            self._waiting_readiness.clear()
+            self._owner = None
+            self._ordinary = None
 
     def _reserve_prefill_lookahead(self, request: Request, computed: int, budget: int) -> int:
         budget = super()._reserve_prefill_lookahead(request, computed, budget)
