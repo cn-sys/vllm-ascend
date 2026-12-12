@@ -108,7 +108,7 @@ def test_reserved_chunk_stays_inside_prompt_boundary():
 
 
 @pytest.fixture
-def native_scheduler(tmp_path):
+def native_scheduler(tmp_path, request):
     """Run the real upstream scheduler and KV manager without executing a model."""
     (tmp_path / "config.json").write_text(
         json.dumps(
@@ -142,9 +142,10 @@ def native_scheduler(tmp_path):
     # CPU platform setup disables asynchronous execution, but this fixture
     # exercises the real asynchronous scheduler without launching a worker.
     config.scheduler_config.async_scheduling = True
-    config.cache_config.num_gpu_blocks = 2048
+    num_blocks = getattr(request, "param", 2048)
+    config.cache_config.num_gpu_blocks = num_blocks
     kv_config = KVCacheConfig(
-        num_blocks=2048,
+        num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
             KVCacheGroupSpec(
@@ -392,6 +393,53 @@ def test_real_scheduler_preserves_fcfs_mixed_batches_and_long_round_robin(native
             assert output == {"short-0": 1, "short-1": 1}
     assert Counter(long_turns[-6:]) == {"long-0": 3, "long-1": 3}
     assert all(left != right for left, right in zip(long_turns[-6:], long_turns[-5:]))
+
+
+@pytest.mark.parametrize("native_scheduler", [514], indirect=True)
+@pytest.mark.parametrize(
+    "active_len,active_steps,head_len,grant",
+    [(2048, 32, 8000, 1), (4096, 4, 8000, 64), (8000, 98, 2048, 64)],
+)
+def test_kv_blocked_head_does_not_idle_running_work(native_scheduler, active_len, active_steps, head_len, grant):
+    scheduler = native_scheduler
+    active = native_request("active", active_len)
+    scheduler.add_request(active)
+    for _ in range(active_steps):
+        output = scheduler.schedule()
+        complete_step(scheduler, output, {} if active.is_prefill_chunk else {"active": [2]})
+
+    # 513 usable blocks. The head fits alone but not alongside the active
+    # request. Neither the decode nor a running long prefill should lose a turn.
+    head, tail = native_request("head", head_len), native_request("tail")
+    scheduler.add_request(head)
+    scheduler.add_request(tail)
+    for _ in range(6):
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {"active": grant}
+        complete_step(scheduler, output, {"active": [2]} if grant == 1 else {})
+        assert list(scheduler.waiting) == [head, tail]
+
+    scheduler.finish_requests(active.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler.schedule().num_scheduled_tokens == {"head": 64}
+
+
+@pytest.mark.parametrize("native_scheduler", [514], indirect=True)
+@pytest.mark.parametrize(
+    "update_len,reserve_full,watermark,expected",
+    [(7680, True, 0, "stream-0"), (7680, True, 1, "long"), (7744, False, 0, "stream-0")],
+)
+def test_streaming_head_admission_counts_held_blocks(native_scheduler, update_len, reserve_full, watermark, expected):
+    scheduler = native_scheduler
+    (session,) = idle_streams(scheduler)
+    scheduler.add_request(native_request("long", 4096))
+    for _ in range(8):
+        complete_step(scheduler, scheduler.schedule(), {})
+    # The stream already holds one block. After eight long chunks, 480
+    # blocks remain, exactly enough for a 7680-token extension.
+    scheduler.scheduler_reserve_full_isl = reserve_full
+    scheduler.kv_cache_manager.watermark_blocks = watermark
+    scheduler.add_request(native_request(session.request_id, update_len, resumable=True))
+    assert scheduler.schedule().num_scheduled_tokens == {expected: 64}
 
 
 def test_exclusive_turn_leaves_ineligible_fcfs_tail_untouched(native_scheduler):

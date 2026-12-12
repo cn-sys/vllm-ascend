@@ -86,6 +86,31 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
             return self._waiting_readiness[request]
         return super()._handle_blocked_waiting_request(request)
 
+    def _waiting_head_fits(self, request: Request) -> bool:
+        """Check native KV admission before giving a waiter the entire step."""
+        cache = self.kv_cache_manager
+        if request.has_encoder_inputs or getattr(cache, "reclaim_blocks", None) is not None:
+            # Only the native allocation path can plan encoder inputs or reclaim blocks.
+            return True
+        # Prefix caching and connectors are disabled. A resumed streaming
+        # request can still hold blocks, which the coordinator accounts for.
+        computed = request.num_computed_tokens
+        end = min(request.num_tokens, self.max_model_len)
+        if not self.scheduler_reserve_full_isl:
+            end = min(end, computed + self.max_num_scheduled_tokens)
+        needed = cache.coordinator.get_num_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=end,
+            new_computed_blocks=cache.empty_kv_cache_blocks.blocks,
+            num_encoder_tokens=0,
+            total_computed_tokens=computed,
+            num_local_computed_tokens=computed,
+            num_tokens_main_model=end,
+            apply_admission_cap=self.scheduler_reserve_full_isl,
+            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+        )
+        return needed + cache.watermark_blocks <= cache.block_pool.get_num_free_blocks()
+
     def _can_join_turn(self, request: Request) -> bool:
         if self._owner is not None:
             return request is self._owner
@@ -113,6 +138,7 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
     def _schedule_exclusive(self, throttle_prefills: bool) -> SchedulerOutput:
         waiting = self._waiting_candidates()
         long_prefills = [r for r in self.running if self._is_long_prefill(r)]
+        num_running_long = len(long_prefills)
         if waiting and self._is_long_prefill(waiting[0]):
             long_prefills.append(waiting[0])
         self._last_long_turn = {r: self._last_long_turn.get(r, self.current_step) for r in long_prefills}
@@ -120,11 +146,19 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
         ordinary.extend(takewhile(lambda r: not self._is_long_prefill(r), waiting))
         # A new long can enter only at the first ready position. Leave queue
         # mutation and blocked-request skip/requeue ordering to the native scan.
+        turn_order = self._last_long_turn.__getitem__
+        owner = None
         if long_prefills and (not ordinary or not self._previous_was_long):
-            self._owner = min(long_prefills, key=self._last_long_turn.__getitem__)
-        elif long_prefills or len(ordinary) < len(self.running) + len(waiting):
+            owner = min(long_prefills, key=turn_order)
+        if waiting and self.running:
+            # Only probe if the selected turn would exclude every running
+            # request. A rejected FCFS head must not force an idle forward.
+            waiting_turn = owner is waiting[0] or (owner is None and num_running_long == len(self.running))
+            if waiting_turn and not self._waiting_head_fits(waiting[0]):
+                owner = min(long_prefills[:num_running_long], key=turn_order, default=None)
+        self._owner = owner
+        if owner is None and (long_prefills or len(ordinary) < len(self.running) + len(waiting)):
             self._ordinary = set(ordinary)
-        owner = self._owner
         try:
             out = super().schedule(throttle_prefills=throttle_prefills)
             if owner is not None:
