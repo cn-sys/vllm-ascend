@@ -1631,38 +1631,18 @@ def test_compare_crash_with_rc3_reports_no_output(tmp_path, monkeypatch, capsys)
     assert manifest["compare_exit"] is None
 
 
-def test_second_plan_does_not_inherit_the_first_compare_exit(tmp_path):
+def test_second_config_does_not_inherit_commands_or_verdict(tmp_path, monkeypatch):
+    no_http(monkeypatch)
     options = make_options(tmp_path)
-    plan = make_plan(tmp_path)
-    other_dir = tmp_path / "other"
-    other_dir.mkdir()
-    plan.data_dir.mkdir(parents=True)
-    records = [
-        {
-            "stage": "compare",
-            "backend": None,
-            "argv": ["python", "compare", "--out", str(other_dir / "compare.md")],
-            "returncode": 0,
-            "env": {},
-            "cwd": "",
-        },
-        {
-            "stage": "compare",
-            "backend": None,
-            "argv": ["python", "compare", "--out", str(other_dir / "compare.json")],
-            "returncode": 0,
-            "env": {},
-            "cwd": "",
-        },
-    ]
-    manifest = parity.build_manifest(
-        plan,
-        {"mrv1": parity.BackendRun("mrv1")},
-        records,
-        {"exit": None, "verdict": None, "md": None, "json": None, "reports": {}},
-        "compare aborted",
-        options,
-    )
+    records = [{"stage": "plan", "argv": ["python", "plan"], "returncode": 0}]
+    first = make_plan(tmp_path / "first")
+    second = make_plan(tmp_path / "second")
+
+    assert parity.execute_config(first, options, FakeExecutor(), records) == parity.EXIT_OK
+    assert parity.execute_config(second, options, FakeExecutor(gate_rc=1), records) == parity.EXIT_INPUT_ERROR
+    manifest = read_manifest(second)
+    assert [record["stage"] for record in manifest["commands"]] == ["plan", "verify-log"]
+    assert manifest["compare_verdict"] is None
     assert manifest["compare_exit"] is None
     assert "did not run for this plan" in manifest["compare_note"]
 
@@ -2119,6 +2099,36 @@ def test_cli_help_through_a_symlink_checkout(tmp_path, script):
     )
     assert result.returncode == 0, result.stderr
     assert "usage:" in result.stdout
+
+
+@pytest.mark.parametrize("via_env", [True, False])
+def test_planner_resolves_relative_glm_snapshot_before_switching_checkout(tmp_path, monkeypatch, capsys, via_env):
+    runtime = tmp_path / "runtime"
+    shutil.copytree(REPO_ROOT, runtime)
+    config = runtime / GLM_DIR / "test-cases.yaml"
+    config.write_text(config.read_text().replace("org/model", "${GLM51_CHECKPOINT}"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GLM51_CHECKPOINT", "./models/my snapshot" if via_env else "unused")
+    flags = [] if via_env else ["--var", "GLM51_CHECKPOINT=./models/my snapshot"]
+    args = [
+        "run",
+        "--dry-run",
+        "--repo-root",
+        str(runtime),
+        "--configs",
+        "test-cases",
+        "--dest",
+        "copies",
+        "--data-dir",
+        "results",
+        *flags,
+    ]
+    assert parity.main(args) == parity.EXIT_OK
+    for backend in json.loads(capsys.readouterr().out)["backends"]:
+        expected = str(tmp_path / "models/my snapshot")
+        assert expected in shlex.split(backend["serve_command"])
+        assert expected in backend["collect_argv"]
+        assert ("GLM51_CHECKPOINT" in backend["resolved_from_environ"]) is via_env
 
 
 def test_real_planner_and_stub_servers_keep_paths_relative_to_the_caller(tmp_path, monkeypatch):

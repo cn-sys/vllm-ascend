@@ -922,6 +922,13 @@ def record_command(
     )
 
 
+def checkpoint_path(value: str) -> str:
+    """Resolve a local model snapshot before switching to the historical checkout."""
+    if not value.strip():
+        raise InputError("GLM51_CHECKPOINT must name a local model snapshot")
+    return str(Path(os.path.expanduser(value)).resolve())
+
+
 class VariableResolver:
     """Expand ``${VAR}`` and bare ``$VAR`` with --var > config env > os.environ precedence.
 
@@ -944,19 +951,15 @@ class VariableResolver:
     def value_of(self, name: str, owner: str | None) -> str | None:
         """Resolve one variable name; ``owner`` enables the self-reference rule."""
         if name in self.variables:
-            return self.variables[name]
-        if name == owner:
+            value = self.variables[name]
+        elif name != owner and name in self.raw:
+            value = self.render_env(name)
+        else:
             value = self.environ.get(name)
             if value is not None:
                 self.resolved_from_environ.add(name)
-            return value
-        if name in self.rendered:
-            return self.rendered[name]
-        if name in self.raw:
-            return self.render_env(name)
-        value = self.environ.get(name)
-        if value is not None:
-            self.resolved_from_environ.add(name)
+        if name == "GLM51_CHECKPOINT" and value is not None:
+            return checkpoint_path(value)
         return value
 
     def render_env(self, key: str) -> str | None:
@@ -1155,6 +1158,9 @@ def execute_backend(
     if port_is_open(run.port):
         raise Aborted(f"port {run.port} is already in use before the {run.backend} server starts")
     env = {**os.environ, **overrides, **options.variables}
+    if "$GLM51_CHECKPOINT" in rendered and "GLM51_CHECKPOINT" in env:
+        # Bare references are expanded later by the server shell.
+        env["GLM51_CHECKPOINT"] = checkpoint_path(env["GLM51_CHECKPOINT"])
 
     def run_child(stage: str, argv: list[str], timeout: float) -> CommandResult:
         try:
@@ -1439,7 +1445,8 @@ def execute_config(
 ) -> int:
     """Run one config end to end; returns the process exit code."""
     runs: dict[str, BackendRun] = {}
-    records = [] if records is None else records
+    # The plan is shared across configs. Keep each config's execution log private.
+    records = list(records or ())
     compare: dict[str, Any] = {"exit": None, "verdict": None, "md": None, "json": None}
     abort_reason: str | None = None
     reused_dir = False
