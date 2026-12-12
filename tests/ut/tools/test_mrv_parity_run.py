@@ -1309,12 +1309,20 @@ def test_reuse_dir_does_not_report_old_responses_after_gate_failure(tmp_path, mo
     plan = make_plan(tmp_path)
     options = replace(make_options(tmp_path), reuse_dir=True)
     assert parity.execute_config(plan, options, FakeExecutor()) == parity.EXIT_OK
+    # The pinned historical comparator emitted a/b paths without backend labels.
+    original = read_manifest(plan)
+    legacy = {
+        key: original["backends"][backend]["collect"] for key, backend in zip(("a", "b"), parity.BACKENDS, strict=True)
+    }
+    (plan.data_dir / "compare.json").write_text(json.dumps(legacy))
     for _ in range(2):
         assert parity.execute_config(plan, options, FakeExecutor(gate_rc=1)) == parity.EXIT_INPUT_ERROR
         assert read_manifest(plan)["backends"]["mrv1"]["collect"] is None
     assert (plan.data_dir / "manifest.prev.json").is_file()
     assert (plan.data_dir / "manifest.prev2.json").is_file()
-    for backend in parity.BACKENDS:
+    archived = json.loads((plan.data_dir / "compare.prev.json").read_text())
+    for key, backend in zip(("a", "b"), parity.BACKENDS, strict=True):
+        assert Path(archived[key]) == plan.data_dir / backend / "collect.prev.jsonl"
         directory = plan.data_dir / backend
         assert not (directory / "collect.jsonl").exists()
         assert (directory / "collect.prev.jsonl").is_file()
@@ -2035,7 +2043,8 @@ def test_planner_resolves_relative_glm_snapshot_before_switching_checkout(tmp_pa
         assert ("GLM51_CHECKPOINT" in backend["resolved_from_environ"]) is via_env
 
 
-def test_real_planner_and_stub_servers_keep_paths_relative_to_the_caller(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dest", ["copies", "results/configs"])
+def test_real_planner_and_stub_servers_keep_paths_relative_to_the_caller(tmp_path, monkeypatch, dest):
     caller, runtime = tmp_path / "caller", tmp_path / "runtime"
     caller.mkdir()
     shutil.copytree(REPO_ROOT, runtime)
@@ -2063,7 +2072,7 @@ def test_real_planner_and_stub_servers_keep_paths_relative_to_the_caller(tmp_pat
             "--configs",
             "test-cases",
             "--dest",
-            "copies",
+            dest,
             "--data-dir",
             "results",
             "--requests",
@@ -2082,12 +2091,12 @@ def test_real_planner_and_stub_servers_keep_paths_relative_to_the_caller(tmp_pat
     manifest = json.loads((caller / "results/manifest.json").read_text())
     assert manifest["compare_verdict"] == "pass"
     assert manifest["data_dir"] == str(caller / "results")
-    assert manifest["dest"] == str(caller / "copies")
+    assert manifest["dest"] == str(caller / dest)
     assert all(command["cwd"] == str(runtime) for command in manifest["commands"])
     for backend in parity.BACKENDS:
-        assert (caller / "copies" / backend / GLM_DIR / "test-cases.yaml").is_file()
+        assert (caller / dest / backend / GLM_DIR / "test-cases.yaml").is_file()
         assert (caller / "results" / backend / "collect.jsonl").is_file()
-    assert not (runtime / "copies").exists()
+    assert not (runtime / dest).exists()
     assert not (runtime / "results").exists()
 
 

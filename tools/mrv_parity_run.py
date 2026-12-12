@@ -1253,38 +1253,48 @@ def relink_archived_reports(data_dir: Path, targets: dict[Path, Path]) -> None:
 
     report_path = targets[data_dir / "compare.json"]
     report = read_object(report_path)
-    markdown = targets[data_dir / "compare.md"]
+    inputs = {}
     for key, backend in zip(("a", "b"), BACKENDS, strict=True):
-        entry = manifest["backends"].get(backend, {})
-        for artifact in ("server_log", "collect"):
-            original = entry.get(artifact)
-            if original and Path(original) in targets:
-                entry[artifact] = str(targets[Path(original)])
-        if entry.get("collect") and report.get(key) == str(data_dir / backend / "collect.jsonl"):
-            report[key] = entry["collect"]
-    if report.get("backend_a") == "mrv1" and report.get("backend_b") == "mrv2":
+        entry = manifest["backends"].get(backend)
+        if not isinstance(entry, dict):
+            continue
+        original = entry.get("collect")
+        for artifact, name in (("server_log", "server.log"), ("collect", "collect.jsonl")):
+            if entry.get(artifact):
+                archived = targets[data_dir / backend / name]
+                entry[artifact] = str(archived) if archived.is_file() else None
+        if isinstance(original, str) and entry.get("collect"):
+            inputs[key] = (original, entry["collect"])
+
+    # Historical reports identify the sources only by a/b, without backend
+    # labels. Verify both against the original manifest before relocating them.
+    if len(inputs) == 2 and all(report.get(key) == old for key, (old, _) in inputs.items()):
+        report.update({key: new for key, (_, new) in inputs.items()})
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    markdown = targets[data_dir / "compare.md"]
     if markdown.is_file() and not markdown.is_symlink():
         with contextlib.suppress(UnicodeError):
             text = markdown.read_text(encoding="utf-8")
-            for backend in BACKENDS:
-                source = data_dir / backend / "collect.jsonl"
-                text = text.replace(f"`{source}`", f"`{targets[source]}`")
+            for old, new in inputs.values():
+                text = text.replace(f"`{old}`", f"`{new}`")
             markdown.write_text(text, encoding="utf-8")
     for suffix in ("md", "json"):
         path = targets[data_dir / f"compare.{suffix}"]
         if manifest.get(f"compare_{suffix}") and path.is_file():
             manifest[f"compare_{suffix}"] = str(path)
-            manifest["compare_reports"][suffix] = report_metadata(path)
+            manifest.setdefault("compare_reports", {})[suffix] = report_metadata(path)
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def prepare_data_dir(data_dir: Path, reuse: bool) -> tuple[bool, list[str]]:
+def prepare_data_dir(data_dir: Path, reuse: bool, copies: tuple[Path, ...] = ()) -> tuple[bool, list[str]]:
     """Archive each run's evidence together so an abort cannot reuse stale results."""
     validate_data_dir(data_dir)
     if not data_dir.exists():
         return False, []
-    if not any(data_dir.iterdir()):
+    # The planner can place its two configuration copies under a fresh
+    # results directory. Only those exact files and their parents are exempt.
+    generated = {item for path in copies if path.is_relative_to(data_dir) for item in (path, *path.parents)}
+    if all(item in generated for item in data_dir.rglob("*")):
         return False, []
     if not reuse:
         raise InputError(f"--data-dir {data_dir} already exists and is not empty; pass --reuse-dir to continue in it")
@@ -1510,7 +1520,9 @@ def execute_config(
     archived_compare: list[str] = []
     if not options.dry_run:
         try:
-            reused_dir, archived_compare = prepare_data_dir(plan.data_dir, options.reuse_dir)
+            reused_dir, archived_compare = prepare_data_dir(
+                plan.data_dir, options.reuse_dir, tuple(plan.copies.values())
+            )
         except InputError as exc:
             return fail(str(exc))
     try:
