@@ -600,6 +600,55 @@ def test_plan_exposes_external_template_placeholders(capsys):
             assert command["argv"] is None
 
 
+def test_plan_keeps_multiline_external_connector_as_one_argument(tmp_path, capsys):
+    config = (
+        ANCHOR_CHAIN
+        + """      - --kv-transfer-config
+      - '{"kv_connector": "MooncakeConnectorV1",
+        "kv_role": "kv_producer",
+        "kv_port": "30000",
+        "kv_connector_extra_config": {
+          "prefill": {"dp_size": 4, "tp_size": 2}
+        }}'
+      - --port
+      - ${PORT}
+"""
+    )
+    root, _ = fake_repo(tmp_path, "multiline", config)
+    payload = cli_json(capsys, ["plan", "--repo-root", str(root), "--print-only", "--dest", str(tmp_path / "out")])
+    expected = yaml.safe_load(config)["templates"][0]["server_cmd_template"]
+    for target in payload["configs"][0]["targets"].values():
+        command = target["commands"][0]
+        assert command["model"] == "org/model"
+        assert shlex.split(command["display"]) == ["vllm", "serve", "org/model", *expected]
+        assert command["placeholders"] == ["PORT"]
+
+
+@pytest.mark.parametrize(
+    "config,reason",
+    [
+        (
+            ANCHOR_CHAIN
+            + """      - --kv-transfer-config
+      - '{"kv_role": "kv_producer",
+        "kv_port": "30000"}
+""",
+            "cannot parse quoted command argument",
+        ),
+        (DEPLOYMENT_CONFIG.replace("serve org/model", "serve"), "no model"),
+        (DEPLOYMENT_CONFIG.replace("org/model", "'org/model"), "cannot parse serve command"),
+        (ANCHOR_CHAIN + "      - |\n", "unsupported command argument"),
+        (ANCHOR_CHAIN + "        unexpected continuation\n", "unsupported command list entry"),
+    ],
+)
+def test_plan_rejects_incomplete_commands_before_writing_copies(tmp_path, capsys, config, reason):
+    root, _ = fake_repo(tmp_path, "incomplete", config)
+    dest = tmp_path / "out"
+    assert dual.main(["plan", "--repo-root", str(root), "--dest", str(dest)]) == dual.EXIT_INPUT_ERROR
+    assert reason in capsys.readouterr().err
+    assert not dest.exists()
+
+
 def test_plan_never_claims_an_argv_that_does_not_round_trip(capsys):
     payload = cli_json(capsys, ["plan", "--print-only", "--dest", str(REPO_ROOT / "ignored")])
     for entry in payload["configs"]:

@@ -699,7 +699,7 @@ def env_float(env: dict[str, str], name: str) -> float | None:
         value = float(raw)
     except ValueError:
         return None
-    return value if value > 0 else None
+    return value if math.isfinite(value) and value > 0 else None
 
 
 def config_env(text: str) -> dict[str, str]:
@@ -1271,8 +1271,8 @@ def report_residual_servers(ports: list[int]) -> bool:
 
 def validate_readiness_timeout(value: float | None) -> None:
     """Reject a nonsensical readiness budget before it reaches the manifest."""
-    if value is not None and value <= 0:
-        raise InputError(f"--readiness-timeout must be positive, got {value:g}")
+    if value is not None and (not math.isfinite(value) or value <= 0):
+        raise InputError(f"--readiness-timeout must be positive and finite, got {value:g}")
 
 
 def build_manifest(

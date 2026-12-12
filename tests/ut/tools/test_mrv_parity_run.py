@@ -1421,7 +1421,8 @@ def test_foreign_listener_is_only_a_warning(tmp_path, monkeypatch, capsys):
 
 def test_readiness_must_be_positive(tmp_path, capsys):
     prompts = write_prompts(tmp_path)
-    for value in ("0", "-5"):
+    for value in ("0", "-5", "nan", "inf"):
+        assert parity.env_float({"budget": value}, "budget") is None
         code = parity.main(
             [
                 "rehearse",

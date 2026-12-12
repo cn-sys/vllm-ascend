@@ -319,12 +319,31 @@ def indented_parts(lines: list[str], key_index: int, key_indent: int) -> list[st
 
 
 def block_list_items(lines: list[str], key_index: int, key_indent: int) -> list[str]:
-    """Arguments of a yaml block list written under one key."""
-    return [
-        parse_scalar(part[1:])
-        for part in indented_parts(lines, key_index, key_indent)
-        if part.startswith("-") and parse_scalar(part[1:]) is not None
-    ]
+    """Fold the quoted JSON arguments used in historical GLM command lists."""
+    items: list[str] = []
+    for part in indented_parts(lines, key_index, key_indent):
+        if part.startswith("#"):
+            continue
+        if part.startswith("- "):
+            items.append(part[2:].strip())
+        elif items and items[-1].startswith(("'", '"')):
+            items[-1] += " " + part
+        else:
+            raise CommandNotFound(f"unsupported command list entry near {part!r}")
+
+    args: list[str] = []
+    for item in items:
+        if not item.startswith(("'", '"')):
+            value = parse_scalar(item)
+            if value is None or value in {"|", ">"}:
+                raise CommandNotFound(f"unsupported command argument {item!r}")
+        else:
+            try:
+                (value,) = shlex.split(item, comments=True)
+            except ValueError as exc:
+                raise CommandNotFound(f"cannot parse quoted command argument {item!r}") from exc
+        args.append(value)
+    return args
 
 
 def list_items(lines: list[str], section: Section) -> list[tuple[int, int]]:
@@ -359,8 +378,8 @@ def model_of_command(command: str) -> str | None:
     """Served model name of a command that already starts with ``vllm serve``."""
     try:
         tokens = shlex.split(command)
-    except ValueError:
-        return None
+    except ValueError as exc:
+        raise CommandNotFound(f"cannot parse serve command: {exc}") from exc
     return tokens[tokens.index("serve") + 1] if "serve" in tokens[:-1] else None
 
 
@@ -375,6 +394,9 @@ def command_record(node: str, display: str, source: str, notes: list[str] | None
     commands with ``${VAR}`` placeholders or with such JSON, because the runner has
     to render them before anything may execute the list.
     """
+    model = model_of_command(display)
+    if not model or model.startswith("-"):
+        raise CommandNotFound(f"{source} has no model after 'vllm serve'")
     normalized = " ".join(display.split())
     placeholders = list(dict.fromkeys(PLACEHOLDER_PATTERN.findall(display)))
     try:
@@ -400,7 +422,7 @@ def command_record(node: str, display: str, source: str, notes: list[str] | None
         or argv is None,
         "placeholders": placeholders,
         "source": source,
-        "model": model_of_command(display),
+        "model": model,
         "notes": notes or [],
     }
 
@@ -419,7 +441,7 @@ def extract_templates(lines: list[str], section: Section) -> list[dict[str, Any]
         node = f"node_index={parse_scalar(node_line[2])}" if node_line is not None else f"templates[{number}]"
         if not args:
             raise CommandNotFound(f"templates[{number}] ({node}) has no server_cmd_template arguments")
-        display = " ".join(["vllm", "serve", model, *args])
+        display = shell_join(["vllm", "serve", model, *args])
         commands.append(command_record(node, display, f"templates[{number}].server_cmd_template + top level model"))
     if not commands:
         raise CommandNotFound("templates section has no entries")

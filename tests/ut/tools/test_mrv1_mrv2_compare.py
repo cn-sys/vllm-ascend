@@ -261,12 +261,13 @@ def test_greedy_check_can_be_disabled(tmp_path: Path):
     assert "greedy exact tokens required: no" in report
 
 
-def test_greedy_policy_needs_temperature_metadata(tmp_path: Path):
+@pytest.mark.parametrize("options", [[], ["--no-greedy-require-exact"]])
+def test_temperature_metadata_is_always_required(tmp_path: Path, options):
     records_a = [make_record("p1", ["a", "b"], backend="mrv1", temperature=0.0)]
     records_b = [make_record("p1", ["a", "b"], backend="mrv2", temperature=0.0)]
     records_a[0].pop("temperature")
 
-    code, report = run_compare(tmp_path, *write_pair(tmp_path, records_a, records_b))
+    code, report = run_compare(tmp_path, *write_pair(tmp_path, records_a, records_b), *options)
 
     assert code == compare_tool.EXIT_MISMATCH
     assert "has no numeric 'temperature'" in report
@@ -1207,7 +1208,16 @@ def test_terminal_finish_reasons_are_required_and_compared(tmp_path, reason_a, r
 
 @pytest.mark.parametrize(
     "reason,logprobs",
-    [("abort", [-0.1]), ("error", [-0.1]), (None, [-0.1]), ("stop", None), ("stop", [True]), ("stop", [-0.1, -1])],
+    [
+        ("abort", [-0.1]),
+        ("error", [-0.1]),
+        (None, [-0.1]),
+        ("stop", None),
+        ("stop", []),
+        ("stop", [None]),
+        ("stop", [True]),
+        ("stop", [-0.1, -1]),
+    ],
 )
 def test_ordinary_collection_rejects_unsuccessful_or_malformed_completions(monkeypatch, reason, logprobs):
     request = {"id": "ordinary", "prompt": "hello", "temperature": 0.0}
@@ -1217,7 +1227,8 @@ def test_ordinary_collection_rejects_unsuccessful_or_malformed_completions(monke
         "token_ids": [1],
         "logprobs": {"tokens": ["token_id:1"], "token_logprobs": logprobs},
     }
-    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: {"choices": [choice]})
+    reply = {"choices": [choice], "usage": {"completion_tokens": 1}}
+    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: reply)
     payload = compare_tool.build_completion_payload(request, "model")
     record = compare_tool.collect_one(request, payload, "baseline", "unused", 1)
     assert not record["parsed_ok"] and "CollectError" in record["error"]

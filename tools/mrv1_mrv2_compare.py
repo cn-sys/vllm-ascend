@@ -549,22 +549,16 @@ def compare_record(
             f"{record_id}: expected backend mrv1 in --a and mrv2 in --b, or baseline in --a and candidate in --b, got "
             f"{record_a['backend']!r}/{record_b['backend']!r}"
         )
-    if (
-        has_temperature(record_a)
-        and has_temperature(record_b)
-        and float(record_a["temperature"]) != float(record_b["temperature"])
-    ):
+    for label, record in (("--a", record_a), ("--b", record_b)):
+        if not has_temperature(record):
+            failures.append(f"{record_id}: {label} record has no numeric 'temperature' for sampling comparison")
+        elif record.get("sampling_params", {}).get("temperature", record["temperature"]) != record["temperature"]:
+            failures.append(f"{record_id}: {label} temperature disagrees with sampling_params")
+    if record_a.get("temperature") != record_b.get("temperature"):
         failures.append(
-            f"{record_id}: temperature differs (--a={record_a['temperature']!r}, "
-            f"--b={record_b['temperature']!r}); the two runs are not the same configuration"
+            f"{record_id}: temperature differs (--a={record_a.get('temperature')!r}, "
+            f"--b={record_b.get('temperature')!r}); the two runs are not the same configuration"
         )
-    if greedy_require_exact:
-        for label, record in (("--a", record_a), ("--b", record_b)):
-            if not has_temperature(record):
-                failures.append(
-                    f"{record_id}: {label} record has no numeric 'temperature'; the greedy exact check needs it "
-                    "(collect always writes it)"
-                )
     if not parsed_ok:
         failures.append(f"{record_id}: at least one run failed to parse the completion (parsed_ok is false)")
 
@@ -1217,6 +1211,8 @@ def collect_one(
             raise CollectError(issue)
         if not tokens:
             raise CollectError("response contained no tokens")
+        if all(value is None for value in logprobs):
+            raise CollectError("response contained no token logprobs")
         if finish_reason not in COMPLETION_FINISH_REASONS:
             raise CollectError(f"unsuccessful or missing finish_reason {finish_reason!r}")
         record["parsed_ok"] = True
