@@ -557,10 +557,13 @@ class RemoteOpenAIServer:
 
                 try:
                     resp = client.get(url)
-                    if resp.status_code == 200:
-                        ready[(node_ip, url)] = True
+                    ready[(node_ip, url)] = resp.status_code == 200
+                    if ready[(node_ip, url)]:
                         logger.info("[READY] Node %s: %s is ready.", node_ip, url)
+                    else:
+                        all_ready = False
                 except RequestException:
+                    ready[(node_ip, url)] = False
                     all_ready = False
                     if should_log:
                         logger.debug("[WAIT] %s: connection failed", url)
