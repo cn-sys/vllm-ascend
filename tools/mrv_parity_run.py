@@ -498,7 +498,6 @@ class ConfigPlan:
     command_counts: dict[str, int] = field(default_factory=dict)
     single_command_override: bool = False
     run_mode: str = "real"
-    engine_ready_timeout: float | None = None
 
 
 @dataclass
@@ -1065,14 +1064,10 @@ def collect_command(model: str, options: Options, run: BackendRun, base_url: str
     ]
 
 
-def effective_readiness_timeout(plan: ConfigPlan, options: Options) -> tuple[float, str]:
-    """Resolve the readiness budget: the config value wins unless the CLI asks for more.
-
-    The config's VLLM_ENGINE_READY_TIMEOUT_S describes the model load budget, so
-    the default 1800 s is only a fallback; an explicit --readiness-timeout may
-    enlarge it but never silently shorten what the config asked for.
-    """
-    config_value = plan.engine_ready_timeout
+def effective_readiness_timeout(overrides: dict[str, str], options: Options) -> tuple[float, str]:
+    """Do not interrupt a server before its effective load budget expires."""
+    key = "VLLM_ENGINE_READY_TIMEOUT_S"
+    config_value = env_float(overrides, key)
     cli_value = options.readiness_timeout
     if cli_value is None:
         if config_value is not None:
@@ -1137,6 +1132,8 @@ def execute_backend(
     overrides.update(
         (key, value) for key, value in options.variables.items() if key in plan.env or key in CHILD_ENV_KEYS
     )
+    if "VLLM_ENGINE_READY_TIMEOUT_S" in os.environ:
+        overrides.setdefault("VLLM_ENGINE_READY_TIMEOUT_S", os.environ["VLLM_ENGINE_READY_TIMEOUT_S"])
     overrides[RUNNER_ENV] = BACKEND_VALUES[run.backend]
     overrides["SERVER_PORT"] = str(run.port)
     if options.repo_root is not None and plan.run_mode == "real":
@@ -1151,7 +1148,7 @@ def execute_backend(
         run.rendered = rendered
     run.env_overrides = overrides
     run.resolved_from_environ = sorted(resolver.resolved_from_environ)
-    run.readiness_timeout, run.readiness_source = effective_readiness_timeout(plan, options)
+    run.readiness_timeout, run.readiness_source = effective_readiness_timeout(overrides, options)
     run.serve_command = rendered
     run.child_env_subset = {key: overrides[key] for key in CHILD_ENV_KEYS if key in overrides}
     run.log_path = plan.data_dir / run.backend / "server.log"
@@ -1226,6 +1223,56 @@ def validate_data_dir(data_dir: Path) -> None:
         raise InputError(f"--data-dir {data_dir} is a regular file, not a directory")
 
 
+def report_metadata(path: Path) -> dict[str, Any]:
+    stat = path.stat()
+    return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "inode": stat.st_ino}
+
+
+def relink_archived_reports(data_dir: Path, targets: dict[Path, Path]) -> None:
+    """Relocate generated file references, keeping actual argv, logs and responses unchanged."""
+
+    def read_object(path: Path) -> dict[str, Any]:
+        # Aborted runs may leave a partial report. Preserve it verbatim.
+        if path.is_file() and not path.is_symlink():
+            with contextlib.suppress(UnicodeError, json.JSONDecodeError):
+                obj = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(obj, dict):
+                    return obj
+        return {}
+
+    manifest_path = targets[data_dir / "manifest.json"]
+    manifest = read_object(manifest_path)
+    if manifest.get("backend_expected") != list(BACKENDS) or not isinstance(manifest.get("backends"), dict):
+        return
+
+    report_path = targets[data_dir / "compare.json"]
+    report = read_object(report_path)
+    markdown = targets[data_dir / "compare.md"]
+    for key, backend in zip(("a", "b"), BACKENDS, strict=True):
+        entry = manifest["backends"].get(backend, {})
+        for artifact in ("server_log", "collect"):
+            original = entry.get(artifact)
+            if original and Path(original) in targets:
+                entry[artifact] = str(targets[Path(original)])
+        if entry.get("collect") and report.get(key) == str(data_dir / backend / "collect.jsonl"):
+            report[key] = entry["collect"]
+    if report.get("backend_a") == "mrv1" and report.get("backend_b") == "mrv2":
+        report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if markdown.is_file() and not markdown.is_symlink():
+        with contextlib.suppress(UnicodeError):
+            text = markdown.read_text(encoding="utf-8")
+            for backend in BACKENDS:
+                source = data_dir / backend / "collect.jsonl"
+                text = text.replace(f"`{source}`", f"`{targets[source]}`")
+            markdown.write_text(text, encoding="utf-8")
+    for suffix in ("md", "json"):
+        path = targets[data_dir / f"compare.{suffix}"]
+        if manifest.get(f"compare_{suffix}") and path.is_file():
+            manifest[f"compare_{suffix}"] = str(path)
+            manifest["compare_reports"][suffix] = report_metadata(path)
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
 def prepare_data_dir(data_dir: Path, reuse: bool) -> tuple[bool, list[str]]:
     """Archive each run's evidence together so an abort cannot reuse stale results."""
     validate_data_dir(data_dir)
@@ -1251,6 +1298,7 @@ def prepare_data_dir(data_dir: Path, reuse: bool) -> tuple[bool, list[str]]:
             path.rename(previous)
             if path in reports:
                 archived.append(str(previous))
+    relink_archived_reports(data_dir, targets)
     return True, archived
 
 
@@ -1382,13 +1430,7 @@ def run_compare(
             raise Aborted(f"compare crashed with {result.returncode} ({detail})")
         if not path.is_file():
             raise Aborted(f"compare exited {result.returncode} and produced no {path.name} this run ({detail})")
-        stat = path.stat()
-        info["reports"][suffix] = {
-            "path": str(path),
-            "size": stat.st_size,
-            "mtime_ns": stat.st_mtime_ns,
-            "inode": stat.st_ino,
-        }
+        info["reports"][suffix] = report_metadata(path)
         info[suffix] = str(path)
         verdict = COMPARE_VERDICTS[result.returncode]
         if suffix == "md":
@@ -1628,7 +1670,6 @@ def load_plans(
                 commands=commands,
                 copies=copies,
                 env=engine_env,
-                engine_ready_timeout=env_float(engine_env, "VLLM_ENGINE_READY_TIMEOUT_S"),
                 command_count=command_count,
                 command_counts=command_counts,
                 single_command_override=override,

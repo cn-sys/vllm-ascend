@@ -595,6 +595,20 @@ def test_rehearse_publishes_the_full_archive(tmp_path):
         assert manifest["backends"][backend]["log_sha256"]
     assert "PASS" in (data / "compare.md").read_text(encoding="utf-8")
 
+    parity.prepare_data_dir(data, reuse=True)
+    previous = json.loads((data / "manifest.prev.json").read_text())
+    assert previous["commands"] == manifest["commands"]
+    archived = json.loads(Path(previous["compare_json"]).read_text())
+    for key, backend in zip(("a", "b"), parity.BACKENDS, strict=True):
+        entry = previous["backends"][backend]
+        assert Path(entry["collect"]) == Path(archived[key]) == data / backend / "collect.prev.jsonl"
+        assert parity.sha256_file(Path(entry["server_log"])) == entry["log_sha256"]
+        assert entry["collect"] in Path(previous["compare_md"]).read_text()
+    for suffix in ("md", "json"):
+        report = Path(previous[f"compare_{suffix}"])
+        assert report == data / f"compare.prev.{suffix}"
+        assert previous["compare_reports"][suffix]["size"] == report.stat().st_size
+
 
 def test_rehearse_aborts_on_an_unset_log(tmp_path):
     data = tmp_path / "data"
@@ -1081,8 +1095,7 @@ def test_manifest_records_the_variables_read_from_the_environment(tmp_path, monk
 
 def test_readiness_uses_the_config_timeout(tmp_path, monkeypatch):
     no_http(monkeypatch)
-    plan = make_plan(tmp_path)
-    plan.engine_ready_timeout = 1830.0
+    plan = make_plan(tmp_path, env={"VLLM_ENGINE_READY_TIMEOUT_S": "1830"})
     options = replace(make_options(tmp_path), readiness_timeout=None)
     assert parity.execute_config(plan, options, FakeExecutor()) == 0
     manifest = read_manifest(plan)
@@ -1091,10 +1104,21 @@ def test_readiness_uses_the_config_timeout(tmp_path, monkeypatch):
     assert manifest["backends"]["mrv1"]["readiness_timeout"] == 1830.0
 
 
+def test_readiness_uses_effective_engine_override(tmp_path, monkeypatch):
+    waits = []
+    no_http(monkeypatch)
+    monkeypatch.setattr(parity, "wait_for_health", lambda url, process, timeout: waits.append(timeout))
+    key = "VLLM_ENGINE_READY_TIMEOUT_S"
+    plan = make_plan(tmp_path, env={key: "5400"})
+    options = make_options(tmp_path, variables={key: "7200"})
+    assert parity.execute_config(plan, options, FakeExecutor()) == parity.EXIT_OK
+    assert waits == [7200, 7200]
+    assert read_manifest(plan)["readiness_timeout"] == 7200
+
+
 def test_cli_readiness_wins_only_when_larger(tmp_path, monkeypatch):
     no_http(monkeypatch)
-    plan = make_plan(tmp_path)
-    plan.engine_ready_timeout = 1830.0
+    plan = make_plan(tmp_path, env={"VLLM_ENGINE_READY_TIMEOUT_S": "1830"})
     larger = replace(make_options(tmp_path), readiness_timeout=2400.0)
     assert parity.execute_config(plan, larger, FakeExecutor()) == 0
     manifest = read_manifest(plan)
@@ -1103,8 +1127,7 @@ def test_cli_readiness_wins_only_when_larger(tmp_path, monkeypatch):
 
     second = tmp_path / "second"
     second.mkdir()
-    plan2 = make_plan(second)
-    plan2.engine_ready_timeout = 1830.0
+    plan2 = make_plan(second, env={"VLLM_ENGINE_READY_TIMEOUT_S": "1830"})
     smaller = replace(make_options(tmp_path), readiness_timeout=300.0)
     assert parity.execute_config(plan2, smaller, FakeExecutor()) == 0
     manifest2 = read_manifest(plan2)
@@ -1113,6 +1136,7 @@ def test_cli_readiness_wins_only_when_larger(tmp_path, monkeypatch):
 
 
 def test_default_readiness_is_1800_and_dry_run_echoes_it(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("VLLM_ENGINE_READY_TIMEOUT_S", raising=False)
     no_http(monkeypatch)
     plan = make_plan(tmp_path)
     options = replace(make_options(tmp_path, dry_run=True), readiness_timeout=None)
