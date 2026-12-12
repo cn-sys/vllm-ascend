@@ -474,6 +474,23 @@ def extract_deployment(lines: list[str], section: Section) -> list[dict[str, Any
     return commands
 
 
+def case_command_field(
+    lines: list[str], sections: list[Section], field: tuple[int, int, str], key: str
+) -> tuple[str, str]:
+    """Read a single-node argument list, keeping JSON and other spaced values shell-safe."""
+    key_index, key_indent, rest = field
+    raw = rest.split(" #", 1)[0].strip()
+    if not raw or raw.startswith("#"):
+        return shell_join(block_list_items(lines, key_index, key_indent)), "block list"
+    if alias := ALIAS_PATTERN.fullmatch(raw):
+        return shell_join(anchor_list_args(lines, sections, alias.group("name"))), raw
+    if raw == "[]":
+        return "", "empty list"
+    if key == "server_cmd_extra" or raw.startswith(("*", "[", "{", "|", ">")):
+        raise CommandNotFound(f"{key} must use a block list or a list alias, got {raw!r}")
+    return parse_scalar(rest) or "", "inline"
+
+
 def extract_test_cases(lines: list[str], sections: list[Section], section: Section) -> list[dict[str, Any]]:
     """Serve commands of a single node config: one per ``test_cases[]`` entry."""
     commands = []
@@ -485,23 +502,15 @@ def extract_test_cases(lines: list[str], sections: list[Section], section: Secti
         found = find_key_line(lines, start, stop, "server_cmd")
         if found is None:
             raise CommandNotFound(f"test_cases[{number}] ({node}) has no server_cmd")
-        key_index, key_indent, rest = found
-        raw = rest.strip()
+        command, source = case_command_field(lines, sections, found, "server_cmd")
         notes: list[str] = []
-        if raw.startswith("*"):
-            alias = ALIAS_PATTERN.search(raw)
-            if alias is None:
-                raise CommandNotFound(f"test_cases[{number}].server_cmd has an unreadable alias {raw!r}")
-            command, source = (
-                shell_join(anchor_list_args(lines, sections, alias.group("name"))),
-                f"*{alias.group('name')}",
-            )
-        elif raw:
-            command, source = parse_scalar(raw) or "", "inline"
-        else:
-            # Keep the arguments shell-safe: a JSON argument with spaces must
-            # stay one token when the executor passes the display to sh -c.
-            command, source = shell_join(block_list_items(lines, key_index, key_indent)), "block list"
+        extra = find_key_line(lines, start, stop, "server_cmd_extra")
+        if extra is not None:
+            # Match SingleNodeConfigLoader._parse_test_cases, including per-case
+            # overrides appended after shared server_cmd anchors.
+            suffix, extra_source = case_command_field(lines, sections, extra, "server_cmd_extra")
+            command = " ".join(filter(None, (command, suffix)))
+            notes.append(f"appended server_cmd_extra ({extra_source})")
         if not command:
             raise CommandNotFound(f"test_cases[{number}].server_cmd is empty")
         if model_of_command(command) is None:

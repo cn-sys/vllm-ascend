@@ -544,6 +544,29 @@ def test_command_record_refuses_argv_and_lists_placeholders():
     assert record["requires_runner_render"] is True
 
 
+@pytest.mark.parametrize("alias", [False, True])
+def test_plan_appends_case_overrides_after_shared_command(alias):
+    args = """      - --max-num-seqs
+      - "4"
+      - --compilation-config
+      - '{"mode": 3}'
+"""
+    if alias:
+        source = f"_overrides: &overrides\n{args}{INLINE_CASE}    server_cmd_extra: *overrides\n"
+    else:
+        source = f"{INLINE_CASE}    server_cmd_extra:\n{args}"
+
+    command = dual.extract_commands(source)[0]
+    case = yaml.safe_load(source)["test_cases"][0]
+    expected = ["vllm", "serve", case["model"], *case["server_cmd"], *case["server_cmd_extra"]]
+    assert shlex.split(command["display"]) == expected
+
+
+def test_plan_rejects_unsupported_case_overrides_instead_of_dropping_flags():
+    with pytest.raises(dual.CommandNotFound, match="server_cmd_extra"):
+        dual.extract_commands(INLINE_CASE + "    server_cmd_extra: [--max-num-seqs, '4']\n")
+
+
 def test_plan_keeps_test_cases_json_arguments_as_single_tokens(capsys):
     payload = cli_json(capsys, ["plan", "--print-only", "--dest", str(REPO_ROOT / "ignored")])
     entry = next(item for item in payload["configs"] if item["path"].endswith("test-cases.yaml"))

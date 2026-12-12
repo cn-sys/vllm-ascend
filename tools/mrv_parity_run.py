@@ -153,7 +153,6 @@ CHILD_ENV_KEYS = (
 REQUIRED_IDENTITY_FIELDS = ("model_revision", "cann_version", "torch_version", "torch_npu_version")
 IDENTITY_FIELDS = (*REQUIRED_IDENTITY_FIELDS, "image_tag", "hardware", "graph_mode")
 STUB_WARNING = "stub rehearsal output, not real measurement"
-SIGNAL_ABORT_REASON: str | None = None
 COMPARE_VERDICTS = {EXIT_OK: "pass", EXIT_MISMATCH: "fail", EXIT_INPUT_ERROR: "inconclusive"}
 FORCE_KILL_SIGNAL = getattr(signal, "SIGKILL", 9)
 DEFAULT_COLLECT_TIMEOUT = 3600.0
@@ -404,26 +403,23 @@ def cleanup_live_processes() -> None:
 
 def handle_termination(signum: int, frame: Any) -> None:
     """Signal handler: signal the child groups, wait their grace, then kill survivors."""
-    global SIGNAL_ABORT_REASON
     signame = signal.Signals(signum).name if signum in signal.valid_signals() else str(signum)
-    SIGNAL_ABORT_REASON = f"terminated by {signame}"
     terminate_process_groups()
-    raise SignalAbort(SIGNAL_ABORT_REASON)
+    raise SignalAbort(f"terminated by {signame}")
 
 
-def install_signal_handlers() -> list[str]:
-    """Install SIGTERM/SIGINT/SIGHUP handlers; returns the names that were installed."""
-    installed: list[str] = []
+def install_signal_handlers(cleanup: contextlib.ExitStack) -> None:
+    """Own termination signals only for the duration of a launcher invocation."""
     for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"):
         signum = getattr(signal, name, None)
-        if signum is None:
+        if signum is None or signal.getsignal(signum) is None:
+            # Python cannot restore an unknown native handler.
             continue
         try:
-            signal.signal(signum, handle_termination)
+            previous = signal.signal(signum, handle_termination)
         except (OSError, ValueError):
             continue
-        installed.append(name)
-    return installed
+        cleanup.callback(signal.signal, signum, previous)
 
 
 atexit.register(cleanup_live_processes)
@@ -1481,8 +1477,6 @@ def execute_config(
         compare = run_compare(plan, options, executor, records)
     except (Aborted, InputError, SignalAbort, OSError, subprocess.SubprocessError) as exc:
         abort_reason = str(exc)
-        if isinstance(exc, SignalAbort) and SIGNAL_ABORT_REASON:
-            abort_reason = SIGNAL_ABORT_REASON
     if options.dry_run:
         return fail(abort_reason or "dry-run failed")
     manifest = build_manifest(plan, runs, records, compare, abort_reason, options, archived_compare, reused_dir)
@@ -2031,10 +2025,11 @@ def main(argv: list[str] | None = None) -> int:
     # The stub owns no child processes. Keep the default SIGTERM action:
     # socketserver can catch SignalAbort while dispatching a request and
     # resume polling after the parent has requested shutdown.
-    if args.handler is not run_stub_server:
-        install_signal_handlers()
     try:
-        return args.handler(args)
+        with contextlib.ExitStack() as cleanup:
+            if args.handler is not run_stub_server:
+                install_signal_handlers(cleanup)
+            return args.handler(args)
     except SignalAbort as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR

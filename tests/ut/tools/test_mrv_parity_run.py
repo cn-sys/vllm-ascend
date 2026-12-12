@@ -3,6 +3,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -1195,19 +1196,19 @@ def test_manifest_records_cli_identity_and_stub_warning(tmp_path, monkeypatch):
     assert manifest["torch_npu_version"] is None
 
 
-def test_install_signal_handlers_registers_available_signals():
-    import signal
+def test_launcher_restores_signal_handlers_after_interrupt(monkeypatch):
+    signals = [getattr(signal, name) for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK") if hasattr(signal, name)]
+    original = {sig: signal.getsignal(sig) for sig in signals}
 
-    original = {name: signal.getsignal(getattr(signal, name)) for name in ("SIGTERM", "SIGINT")}
-    try:
-        installed = parity.install_signal_handlers()
-        assert "SIGTERM" in installed
-        assert "SIGINT" in installed
-        assert signal.getsignal(signal.SIGTERM) is parity.handle_termination
-        assert signal.getsignal(signal.SIGINT) is parity.handle_termination
-    finally:
-        for name, handler in original.items():
-            signal.signal(getattr(signal, name), handler)
+    def interrupt(args):
+        for sig, handler in original.items():
+            if handler is not None:
+                assert signal.getsignal(sig) is parity.handle_termination
+        raise parity.SignalAbort("terminated by SIGINT")
+
+    monkeypatch.setattr(parity, "run_rehearse", interrupt)
+    assert parity.main(["rehearse", "--stub", "--data-dir", "unused"]) == parity.EXIT_INPUT_ERROR
+    assert {sig: signal.getsignal(sig) for sig in signals} == original
 
 
 def test_terminate_process_groups_uses_the_child_group_on_posix(tmp_path, monkeypatch):
@@ -1677,8 +1678,7 @@ def test_handle_termination_sigint_records_and_aborts(monkeypatch):
     monkeypatch.setattr(parity, "terminate_process_groups", lambda: cleaned.append(True))
     with pytest.raises(parity.SignalAbort) as excinfo:
         parity.handle_termination(parity.signal.SIGINT, None)
-    assert parity.SIGNAL_ABORT_REASON == "terminated by SIGINT"
-    assert "SIGINT" in str(excinfo.value)
+    assert str(excinfo.value) == "terminated by SIGINT"
     assert cleaned == [True]
 
 
