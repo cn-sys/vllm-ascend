@@ -1245,6 +1245,28 @@ def test_generated_unicode_separators_round_trip_in_jsonl(tmp_path):
     assert compare_tool.load_jsonl(archive) == rows
 
 
+def test_custom_requests_preserve_fixed_output_requirement(tmp_path, monkeypatch):
+    prompts = tmp_path / "requests.jsonl"
+    request = {"id": "fixed", "prompt": "hello", "max_tokens": 24, "ignore_eos": True}
+    compare_tool.write_jsonl(prompts, [request])
+    (case,) = compare_tool.load_requests(prompts)
+    payload = compare_tool.build_completion_payload(case, "model")
+    assert payload["ignore_eos"] is True
+    choice = {
+        "finish_reason": "stop",
+        "token_ids": [17],
+        "logprobs": {"tokens": ["token_id:17"], "token_logprobs": [-0.5]},
+    }
+    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: {"choices": [choice]})
+    result = compare_tool.collect_one(case, payload, "mrv1", "unused", 1)
+    assert result["sampling_params"]["ignore_eos"] is True
+    assert not result["parsed_ok"]
+
+    compare_tool.write_jsonl(prompts, [{**request, "ignore_eos": "false"}])
+    with pytest.raises(compare_tool.InputError, match="ignore_eos"):
+        compare_tool.load_requests(prompts)
+
+
 @pytest.mark.parametrize("field", ["seed", "top_p", "top_k", "max_tokens"])
 def test_collected_sampling_parameters_reject_different_requests(tmp_path, monkeypatch, field):
     request = {"id": "p1", "prompt": "hello", "temperature": 0.7, "seed": -17, "top_p": 0.85, "top_k": 40}

@@ -181,20 +181,22 @@ REPORT_SUFFIXES = (".md", ".json")
 
 EXAMPLES = """\
 examples:
-  # Two current server configurations, with the same prompts and model weights
+  # Use the exact model ID from /v1/models on each current server.
+  # Without --served-model-name this is the local checkpoint path.
+  model=/path/to/local/GLM-5.1-w4a8
   python tools/mrv1_mrv2_compare.py collect --backend baseline \
-      --base-url http://127.0.0.1:8000 --model GLM-5.1 \
+      --base-url http://127.0.0.1:8000 --model "$model" \
       --requests tools/mrv1_mrv2_prompts.jsonl --out baseline.jsonl
   python tools/mrv1_mrv2_compare.py collect --backend candidate \
-      --base-url http://127.0.0.1:8001 --model GLM-5.1 \
+      --base-url http://127.0.0.1:8001 --model "$model" \
       --requests tools/mrv1_mrv2_prompts.jsonl --out candidate.jsonl
   python tools/mrv1_mrv2_compare.py compare --a baseline.jsonl --b candidate.jsonl --out report.md
   # Historical checkout only: MRV1 server on :8000, MRV2 server on :8001, same weights and same serve flags
   VLLM_USE_V2_MODEL_RUNNER=0 python tools/mrv1_mrv2_compare.py collect \
-      --backend mrv1 --base-url http://127.0.0.1:8000 --model GLM-5.1 \
+      --backend mrv1 --base-url http://127.0.0.1:8000 --model glm-5.1 \
       --requests tools/mrv1_mrv2_prompts.jsonl --out mrv1.jsonl
   VLLM_USE_V2_MODEL_RUNNER=1 python tools/mrv1_mrv2_compare.py collect \
-      --backend mrv2 --base-url http://127.0.0.1:8001 --model GLM-5.1 \
+      --backend mrv2 --base-url http://127.0.0.1:8001 --model glm-5.1 \
       --requests tools/mrv1_mrv2_prompts.jsonl --out mrv2.jsonl
   python tools/mrv1_mrv2_compare.py compare --a mrv1.jsonl --b mrv2.jsonl --out report.md
 """
@@ -1087,6 +1089,8 @@ def load_requests(path: str | Path) -> list[dict[str, Any]]:
         _require_optional_number(request, "temperature", origin)
         _require_optional_number(request, "top_p", origin)
         _require_optional_number(request, "top_k", origin, integer=True)
+        if request.get("ignore_eos") is not None and not isinstance(request["ignore_eos"], bool):
+            raise InputError(f"{origin}: 'ignore_eos' must be a boolean or null")
     return requests
 
 
@@ -1121,6 +1125,8 @@ def build_completion_payload(request: dict[str, Any], model: str, *, glm_mixed: 
     }
     if glm_mixed:
         payload.update(ignore_eos=True, logprobs=GLM_MIXED_LOGPROBS)
+    elif request.get("ignore_eos") is not None:
+        payload["ignore_eos"] = request["ignore_eos"]
     temperature = request.get("temperature")
     payload["temperature"] = GREEDY_TEMPERATURE if temperature is None else float(temperature)
     if request.get("top_p") is not None:
