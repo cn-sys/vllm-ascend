@@ -27,8 +27,9 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 @dataclass(eq=False)
 class SchedulingRequest:
     request_id: str
-    num_prompt_tokens: int
+    num_tokens: int
     num_computed_tokens: int = 0
+    is_prefill_chunk: bool = False
     has_encoder_inputs: bool = False
     use_structured_output: bool = False
     resumable: bool = False
@@ -93,7 +94,7 @@ def test_constrained_requests_keep_native_allocation(constraint):
 
 
 def test_reserved_chunk_stays_inside_prompt_boundary():
-    request = SchedulingRequest("long", 4097, 4096)
+    request = SchedulingRequest("long", 4097, 4096, is_prefill_chunk=True)
     scheduler = make_scheduler([request])
     with (
         patch.object(AsyncScheduler, "schedule", side_effect=RuntimeError("failed dispatch")),
@@ -393,6 +394,24 @@ def test_real_scheduler_preserves_fcfs_mixed_batches_and_long_round_robin(native
     assert all(left != right for left, right in zip(long_turns[-6:], long_turns[-5:]))
 
 
+def test_exclusive_turn_leaves_ineligible_fcfs_tail_untouched(native_scheduler):
+    scheduler = native_scheduler
+    blocked = native_request("blocked", grammar_future=Future())
+    short = native_request("short")
+    longs = [native_request(f"long-{index}", 2049) for index in range(16)]
+    for request in [blocked, short, *longs]:
+        scheduler.add_request(request)
+
+    # A zero token grant in the upstream waiting loop scans and requeues
+    # the entire tail. Only the requests being admitted should reach KV lookup.
+    with patch.object(scheduler, "_get_local_prefix_cache_hit", wraps=scheduler._get_local_prefix_cache_hit) as lookup:
+        for expected, num_admitted in (({"short": 4}, 0), ({"long-0": 64}, 1), ({"short": 1}, 1)):
+            assert scheduler.schedule().num_scheduled_tokens == expected
+            assert list(scheduler.waiting) == [blocked, *longs[num_admitted:]]
+            assert scheduler.deferred_waiting == {blocked}
+        assert [call.args[0] for call in lookup.call_args_list] == [short, longs[0]]
+
+
 def test_real_scheduler_releases_isolation_after_last_prompt_token(native_scheduler):
     scheduler = native_scheduler
     short_request = native_request("short")
@@ -410,6 +429,38 @@ def test_real_scheduler_releases_isolation_after_last_prompt_token(native_schedu
             break
     assert long_chunks == [64] * 32 + [1]
     assert scheduler.schedule().num_scheduled_tokens == {"short": 1, "long": 1}
+
+
+@pytest.mark.parametrize("prompt_len", [2049, 2040])
+def test_preemption_isolates_replayed_output_until_decode(native_scheduler, prompt_len):
+    scheduler = native_scheduler
+    replay = native_request("replay", prompt_len)
+    scheduler.add_request(replay)
+    for _ in range((prompt_len - 1) // 64):
+        complete_step(scheduler, scheduler.schedule(), {})
+    for _ in range(10):
+        complete_step(scheduler, scheduler.schedule(), {"replay": [2]})
+
+    # Both histories now exceed index_topk, but normal decode can still batch.
+    scheduler.add_request(native_request("short"))
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"replay": 1, "short": 4}
+    complete_step(scheduler, output, {"replay": [2], "short": [3]})
+    scheduler.running.remove(replay)
+    scheduler._preempt_request(replay, timestamp=0)
+
+    for _ in range(32):
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {"replay": 64}
+        complete_step(scheduler, output, {})
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {"short": 1}
+        complete_step(scheduler, output, {"short": [3]})
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"replay": prompt_len + 11 - 2048}
+    complete_step(scheduler, output, {"replay": [2]})
+    assert scheduler.schedule().num_scheduled_tokens == {"short": 1, "replay": 1}
 
 
 def test_readiness_cache_is_cleared_after_schedule_failure(native_scheduler):

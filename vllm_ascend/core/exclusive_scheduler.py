@@ -7,6 +7,7 @@ from itertools import chain, takewhile
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue, RequestQueue
 from vllm.v1.request import Request
 
 _MAX_BATCHED_TOKENS = 64
@@ -47,17 +48,18 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
         self._ordinary: set[Request] | None = None
         self._waiting_readiness: dict[Request, bool] = {}
 
-    def _isolation_enabled(self, request: Request) -> bool:
+    def _is_long_prefill(self, request: Request) -> bool:
+        # Preemption resets the computed count and replays the prompt plus
+        # existing output. After admission, upstream tracks the remaining
+        # prefill chunks separately from ordinary one-token decodes.
         return (
-            request.num_prompt_tokens > self.horizon
+            (request.num_computed_tokens == 0 or request.is_prefill_chunk)
+            and request.num_tokens > self.horizon
             and not request.has_encoder_inputs
             and not request.use_structured_output
             and not request.resumable
             and request.pooling_params is None
         )
-
-    def _is_long_prefill(self, request: Request) -> bool:
-        return request.num_computed_tokens < request.num_prompt_tokens and self._isolation_enabled(request)
 
     def _waiting_candidates(self) -> list[Request]:
         free = max(0, self.max_num_active_reqs - len(self.running) - self.num_waiting_for_streaming_input)
@@ -69,8 +71,10 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
             # Native readiness may promote a grammar request or record its error.
             # Reuse the result in the native scan so those effects occur only once.
             ready = super()._handle_blocked_waiting_request(request)
+            if request.num_stale_output_tokens and not request.drop_stale_output:
+                ready = False
             self._waiting_readiness[request] = ready
-            if not ready or (request.num_stale_output_tokens and not request.drop_stale_output):
+            if not ready:
                 continue
             waiting.append(request)
             if len(waiting) == free or self._is_long_prefill(request):
@@ -81,6 +85,22 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
         if request in self._waiting_readiness:
             return self._waiting_readiness[request]
         return super()._handle_blocked_waiting_request(request)
+
+    def _can_join_turn(self, request: Request) -> bool:
+        if self._owner is not None:
+            return request is self._owner
+        return self._ordinary is None or request in self._ordinary
+
+    def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
+        queue = super()._next_waiting_queue(take_async_kv)
+        if queue and (self._owner is not None or self._ordinary is not None):
+            # Let upstream skip blocked heads. Stop at the first ready request
+            # reserved for another turn, before KV lookup. A zero token grant
+            # here would requeue the whole tail and count it as deferred.
+            head = queue.peek_request()
+            if self._waiting_readiness.get(head, True) and not self._can_join_turn(head):
+                return FCFSRequestQueue()
+        return queue
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         try:
@@ -118,17 +138,15 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
 
     def _reserve_prefill_lookahead(self, request: Request, computed: int, budget: int) -> int:
         budget = super()._reserve_prefill_lookahead(request, computed, budget)
+        if not self._can_join_turn(request):
+            return 0
         if self._owner is not None:
-            if request is not self._owner:
-                return 0
             return min(
                 budget,
                 self.max_num_scheduled_tokens - computed % self.max_num_scheduled_tokens,
-                request.num_prompt_tokens - computed,
+                request.num_tokens - computed,
             )
-        if self._ordinary is not None and request not in self._ordinary:
-            return 0
         # Upstream may skip an unready waiter and reach a new one beyond our bounded FCFS lookahead.
-        if computed < request.num_prompt_tokens and self._isolation_enabled(request):
+        if self._is_long_prefill(request):
             return 0
         return budget
