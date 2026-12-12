@@ -49,7 +49,7 @@ def make_scheduler(running):
     scheduler._pause_state = PauseState.UNPAUSED
     scheduler.current_step = 0
     scheduler._last_long_turn = {}
-    scheduler._previous_was_long = False
+    scheduler._last_exclusive_step = None
     scheduler._owner = None
     scheduler._ordinary = None
     scheduler._waiting_readiness = {}
@@ -476,6 +476,32 @@ def test_prefill_cadence_keeps_decode_running(native_scheduler):
         output = scheduler.schedule(throttle_prefills=deferred and not local_cadence)
         assert output.num_scheduled_tokens == ({"short": 1} if deferred else {"long": 64})
         complete_step(scheduler, output, {"short": [2]} if deferred else {})
+
+
+def test_throttled_decode_does_not_consume_a_short_prefill_turn(native_scheduler):
+    scheduler = native_scheduler
+    local_cadence = hasattr(scheduler, "local_prefill_interval")
+    if local_cadence:
+        scheduler.local_prefill_interval = 3
+        scheduler.last_prefill_step = -3
+    for name, length in (("decode", 4), ("short", 64), ("long", 4096)):
+        scheduler.add_request(native_request(name, length))
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"decode": 4, "short": 60}
+    complete_step(scheduler, first, {"decode": [1]})
+    exclusive = scheduler.schedule()
+    assert exclusive.num_scheduled_tokens == {"long": 64}
+    complete_step(scheduler, exclusive, {})
+
+    for step in range(1, 4):
+        output = scheduler.schedule(throttle_prefills=step < 3 and not local_cadence)
+        if "short" in output.num_scheduled_tokens:
+            assert output.num_scheduled_tokens == {"decode": 1, "short": 4}
+            return
+        assert output.num_scheduled_tokens == {"decode": 1}
+        complete_step(scheduler, output, {"decode": [2]})
+    pytest.fail("the next eligible step did not finish the short prefill")
 
 
 def test_exclusive_turn_leaves_ineligible_fcfs_tail_untouched(native_scheduler):
