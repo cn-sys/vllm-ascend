@@ -80,6 +80,7 @@ import socket
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -119,6 +120,10 @@ HISTORICAL_VLLM_VERSION = "0.33.0"
 HISTORICAL_VLLM_COMMIT = "4ba787ec9959e566d3b587a796dff07673324da5"
 HISTORICAL_TORCH_VERSION = "2.10.0+cpu"
 HISTORICAL_TORCH_NPU_VERSION = "2.10.0.post7"
+HISTORICAL_TORCH_VERSIONS = (
+    ("torch_version", HISTORICAL_TORCH_VERSION),
+    ("torch_npu_version", HISTORICAL_TORCH_NPU_VERSION),
+)
 DUAL_TOOL = TOOLS_DIR / "mrv_dual_run.py"
 COMPARE_TOOL = TOOLS_DIR / "mrv1_mrv2_compare.py"
 DEFAULT_REQUESTS = TOOLS_DIR / "mrv1_mrv2_prompts.jsonl"
@@ -171,7 +176,7 @@ STUB_PROMPT_TOKENS = ("stub", "token") + tuple(f"word{index}" for index in range
 STUB_PROMPT_LOGPROBS = tuple(-0.1 * (index + 1) for index in range(len(STUB_PROMPT_TOKENS)))
 HEALTH_POLL_SECONDS = 0.2
 PORT_DRAIN_POLL_SECONDS = 0.05
-GROUP_REAP_POLL_SECONDS = 0.1
+GROUP_REAP_POLL_SECONDS = 0.05
 ATEXIT_STOP_GRACE_SECONDS = 1.0
 REAP_TIMEOUT_SECONDS = 5.0
 MAX_PARENT_CHAIN_DEPTH = 64
@@ -363,49 +368,20 @@ def kill_port_owners(port: int) -> bool:
                 os.kill(pid, signal.SIGTERM)
     if not is_windows():
         deadline = time.monotonic() + PORT_DRAIN_GRACE_SECONDS
-        while time.monotonic() < deadline and listening_pids(port):
+        while time.monotonic() < deadline and owned_listeners(port)[0]:
             time.sleep(PORT_DRAIN_POLL_SECONDS)
-        for pid in owned:
+        # A listener can exit and its port can change owners during the grace period.
+        for pid in set(owned).intersection(owned_listeners(port)[0]):
             with contextlib.suppress(OSError):
                 os.kill(pid, FORCE_KILL_SIGNAL)
     return True
 
 
 def terminate_process_groups(grace: float = DEFAULT_STOP_GRACE) -> None:
-    """SIGTERM the server groups, wait grace, then SIGKILL survivors; used by the handler and atexit."""
+    """Use the same server-tree cleanup for signals, atexit and ordinary exits."""
     for process in list(LIVE_PROCESSES):
-        try:
-            if process.poll() is not None:
-                continue
-            if is_windows():
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False)
-            else:
-                pgid = LIVE_GROUPS.get(process.pid)
-                if pgid is not None:
-                    with contextlib.suppress(OSError):
-                        os.killpg(pgid, signal.SIGTERM)
-                else:
-                    with contextlib.suppress(OSError):
-                        process.terminate()
-        except (OSError, AttributeError):
-            with contextlib.suppress(OSError):
-                process.terminate()
-    deadline = time.monotonic() + max(0.0, grace)
-    while time.monotonic() < deadline and any(p.poll() is None for p in LIVE_PROCESSES):
-        time.sleep(GROUP_REAP_POLL_SECONDS)
-    for process in list(LIVE_PROCESSES):
-        if process.poll() is not None:
-            continue
-        if is_windows():
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False)
-        else:
-            pgid = LIVE_GROUPS.get(process.pid)
-            if pgid is not None:
-                with contextlib.suppress(OSError):
-                    os.killpg(pgid, FORCE_KILL_SIGNAL)
-            else:
-                with contextlib.suppress(OSError):
-                    process.kill()
+        with contextlib.suppress(OSError):
+            _stop_server_tree(process, grace)
     for port in list(LIVE_PORTS):
         with contextlib.suppress(OSError):
             kill_port_owners(port)
@@ -564,14 +540,41 @@ def _signal_process_group(pgid: int, sig: int) -> None:
         os.killpg(pgid, sig)
 
 
-def _wait_process_group(pgid: int, timeout: float) -> bool:
-    """Wait for the group to become empty; True when it did."""
+def _wait_process_group(pgid: int, timeout: float, leader: subprocess.Popen | None = None) -> bool:
+    """Reap the group leader while checking for any surviving children."""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
+        if leader is not None:
+            leader.poll()
         if not _process_group_alive(pgid):
             return True
-        time.sleep(0.05)
-    return not _process_group_alive(pgid)
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(GROUP_REAP_POLL_SECONDS)
+
+
+def _stop_server_tree(process: subprocess.Popen, grace: float) -> None:
+    """Reap the launcher and allow its whole group to exit before escalating."""
+    pgid = LIVE_GROUPS.get(process.pid)
+    if pgid is not None:
+        # The shell may already have exited while workers still hold devices.
+        _signal_process_group(pgid, signal.SIGTERM)
+        if not _wait_process_group(pgid, grace, process):
+            _signal_process_group(pgid, FORCE_KILL_SIGNAL)
+            _wait_process_group(pgid, grace, process)
+    elif process.poll() is None:
+        if is_windows():
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False)
+        else:
+            with contextlib.suppress(OSError):
+                process.terminate()
+        try:
+            process.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                process.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=grace)
 
 
 class Executor:
@@ -615,36 +618,7 @@ class Executor:
         """Stop a server tree: taskkill /T on Windows, the POSIX process group otherwise."""
         process = launch.process
         pgid = LIVE_GROUPS.get(process.pid)
-        if is_windows():
-            # A reaped pid may already belong to another process: never taskkill it.
-            if process.poll() is None:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False)
-            if process.poll() is None:
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    process.wait(timeout=grace)
-                if process.poll() is None:
-                    process.kill()
-        elif pgid is not None:
-            # The group can outlive its leader, so inspect the pgid rather than
-            # the root Popen: a shell that exited early must not hide children.
-            if _process_group_alive(pgid):
-                _signal_process_group(pgid, signal.SIGTERM)
-                if not _wait_process_group(pgid, grace):
-                    _signal_process_group(pgid, FORCE_KILL_SIGNAL)
-                    _wait_process_group(pgid, grace)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                process.wait(timeout=grace)
-        else:
-            if process.poll() is None:
-                with contextlib.suppress(OSError):
-                    process.terminate()
-            try:
-                process.wait(timeout=grace)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(OSError):
-                    process.kill()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    process.wait(timeout=grace)
+        _stop_server_tree(process, grace)
         if launch.port is not None:
             kill_port_owners(launch.port)
             LIVE_PORTS.discard(launch.port)
@@ -820,7 +794,7 @@ def format_variable_problems(plan: ConfigPlan, backend: str, problems: list[dict
     return f"{plan.config_yaml or plan.slug} ({backend}): " + "; ".join(parts)
 
 
-def validate_url(url: str, option: str) -> None:
+def validate_url(url: str, option: str, port: int | None = None) -> None:
     """Refuse a URL that cannot be polled, before any server is launched.
 
     ``urllib`` reports a URL without a scheme as a transport error, so readiness
@@ -829,12 +803,26 @@ def validate_url(url: str, option: str) -> None:
     """
     if not url.lower().startswith(("http://", "https://")):
         raise InputError(f"{option} must start with http:// or https://, got {url!r}")
+    try:
+        endpoint = urllib.parse.urlsplit(url)
+        actual_port = endpoint.port
+    except ValueError as exc:
+        raise InputError(f"{option} has an invalid address: {exc}") from exc
+    if port is not None and (endpoint.hostname not in {"127.0.0.1", "localhost"} or actual_port != port):
+        raise InputError(f"{option} must target the launched server on loopback port {port}, use ${{PORT}}")
 
 
 def base_variables(port: int, backend: str) -> dict[str, str]:
     """Variables every serve command, health URL and base URL may use."""
     value = BACKEND_VALUES[backend]
     return {"PORT": str(port), "SERVER_PORT": str(port), "BACKEND": backend, RUNNER_ENV: value}
+
+
+def validate_ports(port_base: int, configs: int) -> None:
+    """Reserve room for both backends of every requested configuration."""
+    last = port_base + len(BACKENDS) * configs - 1
+    if port_base < 1 or last > 65535:
+        raise InputError(f"--port-base selects ports {port_base} to {last}, expected ports in 1..65535")
 
 
 def port_for(port_base: int, config_index: int, backend: str) -> int:
@@ -1129,9 +1117,9 @@ def execute_backend(
     # variable problem list (and refused as unusable input); checking its scheme
     # here would replace that message with a misleading one about the option.
     if not health_missing:
-        validate_url(health_url, "--health-url")
+        validate_url(health_url, "--health-url", run.port)
     if not base_missing:
-        validate_url(base_url, "--base-url")
+        validate_url(base_url, "--base-url", run.port)
     rendered_env, env_problems = resolver.render_all_env()
     for name, entries in env_problems.items():
         record(entries, f"env:{name}")
@@ -1218,7 +1206,8 @@ def count_records(path: Path | None) -> int | None:
     """Number of JSONL records in a collect output, None when unreadable."""
     if path is None or not path.is_file():
         return None
-    return sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+    with path.open(encoding="utf-8") as records:
+        return sum(1 for line in records if line.strip())
 
 
 def validate_data_dir(data_dir: Path) -> None:
@@ -1228,11 +1217,7 @@ def validate_data_dir(data_dir: Path) -> None:
 
 
 def prepare_data_dir(data_dir: Path, reuse: bool) -> tuple[bool, list[str]]:
-    """Refuse a non-empty data dir unless --reuse-dir, and move old comparison reports out.
-
-    The old reports are archived (reuse) or must not exist (fresh dir), so compare
-    can rely on a report being newly written instead of guessing from its mtime.
-    """
+    """Archive each run's evidence together so an abort cannot reuse stale results."""
     validate_data_dir(data_dir)
     if not data_dir.exists():
         return False, []
@@ -1240,17 +1225,22 @@ def prepare_data_dir(data_dir: Path, reuse: bool) -> tuple[bool, list[str]]:
         return False, []
     if not reuse:
         raise InputError(f"--data-dir {data_dir} already exists and is not empty; pass --reuse-dir to continue in it")
-    archived: list[str] = []
-    for name, previous_name in (("compare.md", "compare.prev.md"), ("compare.json", "compare.prev.json")):
-        report = data_dir / name
-        if report.is_file():
-            previous = data_dir / previous_name
-            report.replace(previous)
-            archived.append(str(previous))
-    for name in ("compare.md", "compare.json"):
-        leftover = data_dir / name
-        if leftover.exists():
-            leftover.unlink()
+    reports = [data_dir / "compare.md", data_dir / "compare.json"]
+    files = [*reports, data_dir / "manifest.json"]
+    files.extend(data_dir / backend / name for backend in BACKENDS for name in ("server.log", "collect.jsonl"))
+    index = 1
+    while True:
+        suffix = "prev" if index == 1 else f"prev{index}"
+        targets = {path: path.with_suffix(f".{suffix}{path.suffix}") for path in files}
+        if not any(path.exists() for path in targets.values()):
+            break
+        index += 1
+    archived = []
+    for path, previous in targets.items():
+        if path.is_file():
+            path.rename(previous)
+            if path in reports:
+                archived.append(str(previous))
     return True, archived
 
 
@@ -1312,8 +1302,8 @@ def build_manifest(
             "readiness_s": run.readiness_s,
             "collect_exit": run.collect_exit,
             "collect_records": run.collect_records,
-            "server_log": str(run.log_path) if run.log_path else None,
-            "collect": str(run.collect_path) if run.collect_path else None,
+            "server_log": str(run.log_path) if run.log_path and run.log_path.is_file() else None,
+            "collect": str(run.collect_path) if run.collect_path and run.collect_path.is_file() else None,
             "gate_stdout": run.gate_stdout,
             "ignored_commands": run.ignored_commands,
             "serve_command": run.serve_command,
@@ -1697,6 +1687,7 @@ def run_rehearse(args: argparse.Namespace) -> int:
     try:
         data_dir = Path(args.data_dir).resolve()
         validate_data_dir(data_dir)
+        validate_ports(args.port_base, 1)
         serve_cmd = args.serve_cmd or stub_command()
         options = rehearse_options(args)
         plan = ConfigPlan(
@@ -1724,21 +1715,26 @@ def _residual_ports(plans: list[ConfigPlan], options: Options) -> list[int]:
     return [port_for(options.port_base, plan.index, backend) for plan in plans for backend in BACKENDS]
 
 
-def validate_historical_runtime(repo_root: Path) -> dict[str, str]:
-    """Refuse real dual runs unless the selected checkout and interpreter match."""
-    if not (repo_root / "vllm_ascend/worker/v1/model_runner.py").is_file():
-        raise InputError("MRV1 is absent; current main cannot run a dual-run comparison")
-    if git_head(repo_root) != HISTORICAL_REPO_COMMIT:
-        raise InputError(f"real dual runs require --repo-root at {HISTORICAL_REPO_COMMIT}")
+def require_clean_runtime_sources(repo_root: Path, package: str) -> None:
+    """Check the Python and native sources without rejecting unrelated local changes."""
     status = subprocess.run(
-        ["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=all", "--", "vllm_ascend", "csrc"],
+        ["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=all", "--", package, "csrc"],
         capture_output=True,
         text=True,
         timeout=GIT_TIMEOUT_SECONDS,
         check=False,
     )
     if status.returncode or status.stdout.strip():
-        raise InputError("historical runtime sources must be clean before a real dual run")
+        raise InputError(f"historical {package} runtime sources must be clean before a real dual run ({repo_root})")
+
+
+def validate_historical_runtime(repo_root: Path) -> dict[str, str]:
+    """Refuse real dual runs unless the selected checkout and interpreter match."""
+    if not (repo_root / "vllm_ascend/worker/v1/model_runner.py").is_file():
+        raise InputError("MRV1 is absent; current main cannot run a dual-run comparison")
+    if git_head(repo_root) != HISTORICAL_REPO_COMMIT:
+        raise InputError(f"real dual runs require --repo-root at {HISTORICAL_REPO_COMMIT}")
+    require_clean_runtime_sources(repo_root, "vllm_ascend")
     env = dict(os.environ)
     env["PYTHONPATH"] = str(repo_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     probe = subprocess.run(
@@ -1768,16 +1764,16 @@ def validate_historical_runtime(repo_root: Path) -> dict[str, str]:
     if (
         identity.get("vllm_version", "").split("+")[0] != HISTORICAL_VLLM_VERSION
         or identity.get("plugin") != str(repo_root / "vllm_ascend/__init__.py")
-        or identity.get("torch_version") != HISTORICAL_TORCH_VERSION
-        or identity.get("torch_npu_version") != HISTORICAL_TORCH_NPU_VERSION
+        or any(identity.get(name) != version for name, version in HISTORICAL_TORCH_VERSIONS)
     ):
         raise InputError(
-            "activate the historical vLLM 0.33.0 environment with torch 2.10.0+cpu and "
-            "torch-npu 2.10.0.post7; the selected plugin source must be importable"
+            f"activate the historical vLLM {HISTORICAL_VLLM_VERSION} environment with torch {HISTORICAL_TORCH_VERSION} "
+            f"and torch-npu {HISTORICAL_TORCH_NPU_VERSION}; the selected plugin source must be importable"
         )
     upstream_root = identity.get("vllm_source")
     if not upstream_root or git_head(Path(upstream_root)) != HISTORICAL_VLLM_COMMIT:
         raise InputError(f"historical vLLM source checkout must be at {HISTORICAL_VLLM_COMMIT}")
+    require_clean_runtime_sources(Path(upstream_root), "vllm")
     # Editable finders can resolve a sibling installation even when the
     # selected checkout supplies the correct Python package.
     origin = identity.get("native_extension")
@@ -1798,6 +1794,7 @@ def run_real(args: argparse.Namespace) -> int:
     if not slugs:
         return fail("--configs needs at least one config slug")
     try:
+        validate_ports(args.port_base, len(slugs))
         # Child tools and servers run inside the selected historical checkout.
         # Resolve user paths before that cwd change so every process uses the
         # same inputs, generated configurations and output directory.
@@ -1828,6 +1825,12 @@ def run_real(args: argparse.Namespace) -> int:
             graph_mode=args.graph_mode,
         )
         if not options.dry_run:
+            # The manifest must agree with the versions checked by the interpreter probe.
+            for name, version in HISTORICAL_TORCH_VERSIONS:
+                declared = getattr(options, name)
+                if declared is not None and declared != version:
+                    flag = "--" + name.replace("_", "-")
+                    raise InputError(f"{flag} must be {version} for a real dual run, got {declared!r}")
             options = replace(options, native_extension=validate_historical_runtime(options.runtime_root))
         records: list[dict[str, Any]] = []
         plans, problems = load_plans(slugs, data_dir, options, Executor(), records)
@@ -1892,25 +1895,28 @@ class StubHandler(BaseHTTPRequestHandler):
         if self.path.split("?")[0] != "/v1/completions":
             self.send_json(404, {"error": "not found"})
             return
-        tokens = list(STUB_PROMPT_TOKENS[: self.tokens])
-        token_ids = list(range(self.tokens))
+        budget = request.get("max_tokens", self.tokens)
+        count = min(self.tokens, budget)
+        tokens = list(STUB_PROMPT_TOKENS[:count])
+        token_ids = list(range(count))
         logprob_tokens = (
             [f"token_id:{token}" for token in token_ids] if request.get("return_tokens_as_token_ids") else tokens
         )
-        logprobs = list(STUB_PROMPT_LOGPROBS[: self.tokens])
+        logprobs = list(STUB_PROMPT_LOGPROBS[:count])
         self.send_json(
             200,
             {
                 "id": "stub",
                 "object": "text_completion",
                 "model": "stub-model",
+                "usage": {"completion_tokens": count},
                 "choices": [
                     {
                         "index": 0,
                         "text": " ".join(tokens),
                         "logprobs": {"tokens": logprob_tokens, "token_logprobs": logprobs},
                         "token_ids": token_ids if request.get("return_token_ids") else None,
-                        "finish_reason": "length",
+                        "finish_reason": "length" if count == budget else "stop",
                     }
                 ],
             },
@@ -1960,8 +1966,16 @@ def add_common_options(parser: argparse.ArgumentParser, *, allow_mixed: bool = F
     workload.add_argument("--requests", default=str(DEFAULT_REQUESTS), help="prompt JSONL replayed by collect")
     if allow_mixed:
         workload.add_argument("--glm-mixed", action="store_true", help="run five four-way 16/512-token GLM-5.1 cohorts")
-    parser.add_argument("--health-url", default=DEFAULT_HEALTH_URL, help="readiness URL, placeholders allowed")
-    parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="server root for collect, placeholders allowed")
+    parser.add_argument(
+        "--health-url",
+        default=DEFAULT_HEALTH_URL,
+        help="readiness URL on 127.0.0.1 or localhost with the assigned ${PORT}",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=DEFAULT_BASE_URL,
+        help="collection root on 127.0.0.1 or localhost with the assigned ${PORT}",
+    )
     parser.add_argument(
         "--readiness-timeout",
         type=float,
@@ -1975,7 +1989,7 @@ def add_common_options(parser: argparse.ArgumentParser, *, allow_mixed: bool = F
     parser.add_argument(
         "--reuse-dir",
         action="store_true",
-        help="continue in a non-empty --data-dir, archiving the old compare.md as compare.prev.md",
+        help="archive the previous manifest, reports, logs and collections with a .prev suffix before reuse",
     )
     parser.add_argument("--var", action="append", default=[], metavar="NAME=VALUE", help="placeholder value")
     parser.add_argument("--image-tag", default=None, help="container image tag recorded in the manifest")

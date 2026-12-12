@@ -1413,7 +1413,7 @@ Expected Result:
 
 Current main supports Model Runner V2 only. The [single-node configuration](https://github.com/vllm-project/vllm-ascend/blob/main/tests/SIT/cases/models/configs/GLM/GLM5_1-W4A8-A2-exclusive-piecewise.yaml) targets eight 64 GiB Ascend 910B3 NPUs with TP8, DP1 and expert parallelism. It compiles PIECEWISE graphs for capture sizes 1, 2, 4, 32, 33 and 64, allows four sequences with an 8192-token context limit, and uses a 64-token batch budget. Prefix caching and speculative decoding are disabled.
 
-The optional exclusive scheduler isolates ordinary text prefills longer than the model's sparse index limit (2048 tokens for this checkpoint). Long requests take turns with ordinary requests, while ready requests can decode together. This can increase time to first token when several long prompts arrive together. The scheduler requires the configuration's batch budget, sequence limit and topology; it rejects unsupported prefix caching, speculative decoding, connector and other scheduling combinations.
+The optional exclusive scheduler isolates ordinary text prefills longer than the model's sparse index limit (2048 tokens for this checkpoint). After preemption, the replay length includes previously generated tokens. Long requests take turns with ordinary requests, while ready requests can decode together. This can increase time to first token when several long prompts arrive together. The scheduler requires the configuration's batch budget, sequence limit and topology; it rejects unsupported prefix caching, speculative decoding, connector and other scheduling combinations.
 
 The configuration opts into `precision_config.unfused_add_rms_norm` and `precision_config.canonical_sfa_indices` through `--additional-config`, and sets `ascend_compilation_config.fuse_norm_quant` to false. These precision options do not replace the current sampler or establish token parity with a previous vLLM version. See [Additional Configuration](../../user_guide/configuration/additional_config.md) for their defaults and scope.
 
@@ -1441,7 +1441,50 @@ CONFIG_YAML_PATH=GLM5_1-W4A8-A2-exclusive-piecewise.yaml \
 python -m pytest -sv tests/e2e/common/single_node/test_single_node.py
 ```
 
-This checks service startup and completion output. For output comparisons between separately launched current servers, collect each leg with `tools/mrv1_mrv2_compare.py collect --backend baseline` or `--backend candidate`, then pass those archives to `compare --a baseline.jsonl --b candidate.jsonl --out comparison.md`. These labels compare API responses independently of runner selection and do not require the old runner environment variable. Use `--help` for the endpoint, model, prompt and output arguments. Generated token IDs are required for exact token evidence, and logprobs are aligned by ID. Decoded text is retained for display. Compare throughput and latency under the same input lengths, output budgets and concurrency, retaining the server logs, runtime versions and graph metrics.
+This checks service startup and completion output. For output comparisons between separately launched current servers, collect each leg with `tools/mrv1_mrv2_compare.py collect --backend baseline` or `--backend candidate`, then pass those archives to `compare --a baseline.jsonl --b candidate.jsonl --out comparison.md`. These labels compare API responses independently of runner selection and do not require the old runner environment variable. Use `--help` for the endpoint, model, prompt and output arguments. Generated token IDs are required for exact token evidence, and logprobs are compared over the shared token prefix. A missing or null temperature is sent as 0.0. Decoded text is retained for display. Compare throughput and latency under the same input lengths, output budgets and concurrency, retaining the server logs, runtime versions and graph metrics.
+
+#### Checking GLM reasoning and tool calls
+
+Run this check against each running GLM server with the configuration above. Adjust the port to match the server. Token comparisons use the completions endpoint. These checks exercise the chat parsers separately.
+
+```python
+import json
+import requests
+
+base = "http://127.0.0.1:8000/v1"
+model = requests.get(f"{base}/models", timeout=10).json()["data"][0]["id"]
+
+
+def chat(prompt, thinking, budget, **options):
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+        "max_tokens": budget,
+        "chat_template_kwargs": {"enable_thinking": thinking},
+    }
+    response = requests.post(f"{base}/chat/completions", json={**body, **options}, timeout=600)
+    response.raise_for_status()
+    return response.json()["choices"][0]["message"]
+
+
+reply = chat("Calculate 14 + 17. Think briefly. Give the numeric result after thinking.", True, 256)
+assert reply.get("reasoning") or reply.get("reasoning_content")
+assert "31" in reply["content"] and "<think>" not in reply["content"] and "</think>" not in reply["content"]
+
+function = {"type": "function", "function": {"name": "add_numbers"}}
+schema = {
+    "type": "object",
+    "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+    "required": ["a", "b"],
+    "additionalProperties": False,
+}
+tool = {"type": "function", "function": {"name": "add_numbers", "parameters": schema}}
+reply = chat("Use add_numbers to add 14 and 17.", False, 128, tools=[tool], tool_choice=function)
+call, = reply["tool_calls"]
+assert call["function"]["name"] == "add_numbers"
+assert json.loads(call["function"]["arguments"]) == {"a": 14, "b": 17}
+```
 
 #### Replaying the historical two-runner comparison
 

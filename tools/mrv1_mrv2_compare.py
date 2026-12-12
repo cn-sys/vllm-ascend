@@ -27,7 +27,8 @@ check cannot prove server identity; the historical executor also gates server lo
 
 1. ``collect`` replays one prompt set against a running server and stores the
    generated token IDs plus their logprobs as JSONL. Collect both legs with the
-   same prompts and sampling parameters.
+   same prompts and sampling parameters. Missing or null temperatures are
+   sent as 0.0 (greedy) so both servers use the same explicit setting.
 2. ``compare`` diffs the two JSONL files and emits a Markdown or JSON report.
 
 Only the Python standard library is imported, so ``compare`` runs on a
@@ -44,11 +45,10 @@ whether the greedy exact-match rule applies, so it treats a record without one
 as unusable input. Both terminal finish reasons and the recorded sampling parameters must
 agree. Pairs of legacy records without sampling parameters can still be compared.
 
-Logprobs are compared only at positions where both runs emitted the same token;
-a position whose tokens differ is reported as non-comparable and never fails a
-run, because a non-greedy sample legitimately diverges there. A comparable
-position that lacks a logprob on both sides (or on one side) is counted as
-missing evidence instead of being compared.
+Logprobs are compared only within the common prefix of generated token IDs.
+After the first divergence the model conditions on different histories, even
+if some later IDs match. Those later matches still count towards the sampled
+token match rate. Missing logprobs within the prefix count as missing evidence.
 
 ``compare`` decides one of three verdicts per record and aggregates them:
 
@@ -67,8 +67,8 @@ formats):
 * ``--max-single-sided-missing-ratio`` (default 0.00): a position where exactly
   one run carries a logprob is asymmetric evidence; above this share the record
   fails. The default fails on any single-sided position.
-* ``--min-comparable-positions`` (default 16): absolute lower bound on the number
-  of token-equal (comparable) positions. Fewer positions cannot carry a verdict,
+* ``--min-comparable-positions`` (default 16): absolute lower bound on the length
+  of the common prefix of generated IDs. Fewer positions cannot carry a verdict,
   however consistent they look, so the record is inconclusive.
 * ``--min-logprob-coverage`` (default 0.90): of the comparable positions, this
   share must carry a logprob on both sides, otherwise the record is inconclusive.
@@ -78,10 +78,11 @@ formats):
   passes (e.g. 0.90 with the default); only strictly less is inconclusive.
 
 Metric denominators: ``position_total = max(len(tokens_a), len(tokens_b))``;
-``position_matches`` counts positions whose tokens are equal (the comparable
-positions, and also the numerator of ``exact_rate = position_matches /
-position_total``); ``single_sided_missing_ratio = missing_one_side /
-position_matches``; ``logprob_coverage = both_present / position_matches``.
+``position_matches`` counts positions whose tokens are equal, including matches
+after divergence. ``exact_rate = position_matches / position_total``.
+``comparable_positions`` counts tokens in the common prefix.
+``single_sided_missing_ratio = missing_one_side / comparable_positions`` and
+``logprob_coverage = both_present / comparable_positions``.
 Decision order per record: structural failure, no tokens, non-greedy exact rate,
 single-sided missing ratio, comparable position count, logprob coverage, PASS.
 
@@ -91,8 +92,8 @@ Failure semantics:
   contradicting ``--backend``, unreadable prompt file, missing ``--out``, a
   ``--timeout`` that is zero, negative or not finite) ->
   exit 2, **no output file is written**.
-* ``collect`` request-level failure (HTTP error, timeout, response without
-  tokens or logprobs) -> the JSONL **is** written, the record keeps
+* ``collect`` request-level failure (HTTP error, timeout, aborted generation,
+  response without tokens or logprobs) -> the JSONL **is** written, the record keeps
   ``parsed_ok: false`` plus an ``error`` message, exit 1.
 * ``compare`` unusable input (unreadable file, malformed JSONL, missing or
   duplicate field/id, unknown ``--out`` suffix, negative or non-finite
@@ -131,6 +132,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path
 from threading import Barrier, BrokenBarrierError
 from typing import Any
@@ -168,6 +170,7 @@ VERDICT_EXIT_CODES = {
 }
 RECORD_FIELDS = ("id", "backend", "prompt_sha1", "tokens", "logprobs", "finish_reason", "parsed_ok")
 SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "seed", "max_tokens", "ignore_eos")
+COMPLETION_FINISH_REASONS = ("stop", "length", "repetition")
 # Frozen GLM-5.1 chat-template token IDs for the English calibration prompt.
 GLM_SHORT_IDS = (154827, 840, 20726, 1128, 264, 10245, 1372, 374, 11, 7086, 264, 2805, 3110, 13, 154828, 154842)
 GLM_MIXED_COHORTS = 5
@@ -264,10 +267,11 @@ def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
     file_path = Path(path)
     try:
         text = file_path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise InputError(f"cannot read {file_path}: {exc}") from exc
     records: list[dict[str, Any]] = []
-    for line_number, raw_line in enumerate(text.splitlines(), start=1):
+    # Unicode line separators are legal inside JSON strings, including generated text.
+    for line_number, raw_line in enumerate(text.split("\n"), start=1):
         line = raw_line.strip()
         if not line:
             continue
@@ -337,7 +341,7 @@ def index_records(records: list[dict[str, Any]], origin: str) -> dict[str, dict[
 def has_temperature(record: dict[str, Any]) -> bool:
     """Whether the record carries a numeric sampling temperature."""
     temperature = record.get("temperature")
-    return isinstance(temperature, (int, float)) and not isinstance(temperature, bool)
+    return type(temperature) in (int, float) and temperature >= 0 and math.isfinite(temperature)
 
 
 def is_greedy(record: dict[str, Any]) -> bool:
@@ -352,6 +356,36 @@ def valid_token_ids(value: Any) -> bool:
     return isinstance(value, list) and all(type(token) is int and token >= 0 for token in value)
 
 
+def completion_length_error(record: dict[str, Any]) -> str | None:
+    """Check both newly collected responses and replayed archives against their token budget."""
+    params = record.get("sampling_params", {})
+    budget = params.get("max_tokens")
+    count = len(record["tokens"])
+    if budget is not None:
+        if type(budget) is not int or budget <= 0 or count > budget:
+            return "completion exceeds or has an invalid max_tokens budget"
+        if record["finish_reason"] == "length" and count != budget:
+            return "completion stopped at length before reaching max_tokens"
+    if params.get("ignore_eos") and (count != budget or record["finish_reason"] != "length"):
+        return "fixed-length completion did not finish at its token budget"
+    if "usage" in record:
+        usage = record["usage"]
+        if (
+            not isinstance(usage, dict)
+            or type(usage.get("completion_tokens")) is not int
+            or usage["completion_tokens"] != count
+        ):
+            return "usage.completion_tokens disagrees with generated token IDs"
+        prompt = record.get("prompt_token_ids")
+        if prompt is not None and (
+            not valid_token_ids(prompt)
+            or type(usage.get("prompt_tokens")) is not int
+            or usage["prompt_tokens"] != len(prompt)
+        ):
+            return "usage.prompt_tokens disagrees with prompt_token_ids"
+    return None
+
+
 def comparison_tokens(record: dict[str, Any], label: str, failures: list[str]) -> list[str] | None:
     """Require aligned ID evidence; decoded strings cannot establish token identity."""
     ids = record.get("token_ids")
@@ -361,6 +395,8 @@ def comparison_tokens(record: dict[str, Any], label: str, failures: list[str]) -
             "collect it again with token ID support"
         )
         return None
+    if record["parsed_ok"] and (issue := completion_length_error(record)):
+        failures.append(f"{record['id']}: {label} {issue}")
     return [f"token_id:{token}" for token in ids]
 
 
@@ -394,7 +430,7 @@ def token_fragment(tokens: list[str], position: int) -> str:
 
 @dataclass
 class IncomparablePosition:
-    """One aligned position whose tokens differ, so its logprobs are not comparable."""
+    """One aligned position where either the token or its preceding context differs."""
 
     position: int
     token_a: str
@@ -422,19 +458,13 @@ def compare_logprobs(
     max_logprob_delta: float,
     failures: list[str],
 ) -> LogprobStats:
-    """Compare logprobs only where both runs emitted the same token.
-
-    A position whose tokens differ is not comparable: the two values belong to
-    different random variables, so their difference says nothing about parity.
-    Those positions are reported instead of failing the run, which is what makes
-    a legitimately diverging non-greedy sample comparable at all.
-    """
+    """Compare each chosen token's logprob only while the two histories agree."""
     stats = LogprobStats()
     deltas: list[tuple[int, float]] = []
     for position, (token_a, token_b, value_a, value_b) in enumerate(
         zip(tokens_a, tokens_b, logprobs_a, logprobs_b, strict=False)
     ):
-        if token_a != token_b:
+        if stats.incomparable or token_a != token_b:
             stats.incomparable.append(IncomparablePosition(position, token_a, token_b))
             continue
         if value_a is None and value_b is None:
@@ -546,8 +576,8 @@ def compare_record(
     reason_a, reason_b = record_a["finish_reason"], record_b["finish_reason"]
     if reason_a != reason_b:
         failures.append(f"{record_id}: finish_reason differs (--a={reason_a!r}, --b={reason_b!r})")
-    elif parsed_ok and not reason_a:
-        failures.append(f"{record_id}: both completions lack a terminal finish_reason")
+    elif parsed_ok and reason_a not in COMPLETION_FINISH_REASONS:
+        failures.append(f"{record_id}: unsuccessful or missing finish_reason {reason_a!r}")
 
     divergence_at: int | None = None
     fragment_a = ""
@@ -571,9 +601,10 @@ def compare_record(
         failures,
     )
     exact_rate = position_matches / position_total if position_total else None
-    comparable_ratio = exact_rate
-    single_sided_ratio = logprob_stats.missing_one_side / position_matches if position_matches else 0.0
-    coverage = logprob_stats.positions / position_matches if position_matches else (0.0 if position_total else None)
+    comparable = logprob_stats.positions + logprob_stats.missing_both + logprob_stats.missing_one_side
+    comparable_ratio = _rate(comparable, position_total)
+    single_sided_ratio = logprob_stats.missing_one_side / comparable if comparable else 0.0
+    coverage = logprob_stats.positions / comparable if comparable else (0.0 if position_total else None)
     verdict = VERDICT_PASS
     verdict_reason = ""
     if failures:
@@ -588,23 +619,23 @@ def compare_record(
             f"non-greedy exact token match rate {exact_rate:.2%} is below "
             f"--min-exact-match-rate {thresholds.min_exact_match_rate:.0%}"
         )
-    elif position_matches and single_sided_ratio > thresholds.max_single_sided_missing_ratio:
+    elif comparable and single_sided_ratio > thresholds.max_single_sided_missing_ratio:
         verdict = VERDICT_FAIL
         verdict_reason = (
-            f"single-sided missing logprobs {logprob_stats.missing_one_side}/{position_matches} "
+            f"single-sided missing logprobs {logprob_stats.missing_one_side}/{comparable} "
             f"({single_sided_ratio:.2%}) exceed "
             f"--max-single-sided-missing-ratio {thresholds.max_single_sided_missing_ratio:.2%}"
         )
-    elif position_matches < thresholds.min_comparable_positions:
+    elif comparable < thresholds.min_comparable_positions:
         verdict = VERDICT_INCONCLUSIVE
         verdict_reason = (
-            f"evidence insufficient: only {position_matches} comparable position(s), "
+            f"evidence insufficient: only {comparable} comparable position(s), "
             f"--min-comparable-positions is {thresholds.min_comparable_positions}"
         )
     elif coverage is not None and coverage < thresholds.min_logprob_coverage:
         verdict = VERDICT_INCONCLUSIVE
         verdict_reason = (
-            f"evidence insufficient: logprob coverage {logprob_stats.positions}/{position_matches} "
+            f"evidence insufficient: logprob coverage {logprob_stats.positions}/{comparable} "
             f"({coverage:.2%}) < --min-logprob-coverage {thresholds.min_logprob_coverage:.0%} "
             f"(both missing {logprob_stats.missing_both}, one side missing {logprob_stats.missing_one_side})"
         )
@@ -624,7 +655,7 @@ def compare_record(
         comparable_ratio=comparable_ratio,
         single_sided_missing_ratio=single_sided_ratio,
         logprob_coverage=coverage,
-        comparable_positions=position_matches,
+        comparable_positions=comparable,
         missing_both_logprobs=logprob_stats.missing_both,
         missing_one_side_logprobs=logprob_stats.missing_one_side,
         verdict=verdict,
@@ -734,6 +765,7 @@ def summarize(report: ComparisonReport) -> dict[str, Any]:
     sampled = [diff for diff in report.diffs if not diff.greedy]
     position_total = sum(diff.position_total for diff in report.diffs)
     position_matches = sum(diff.position_matches for diff in report.diffs)
+    comparable = sum(diff.comparable_positions for diff in report.diffs)
     logprob_positions = sum(diff.logprob_positions for diff in report.diffs)
     single_sided_missing = sum(diff.missing_one_side_logprobs for diff in report.diffs)
     logprob_delta_sum = sum(diff.logprob_delta_sum for diff in report.diffs)
@@ -763,9 +795,9 @@ def summarize(report: ComparisonReport) -> dict[str, Any]:
         "inconclusive_records": [diff.record_id for diff in report.diffs if diff.verdict == VERDICT_INCONCLUSIVE],
         "failed_records": [diff.record_id for diff in report.diffs if diff.verdict == VERDICT_FAIL],
         "exact_match_rate": _rate(position_matches, position_total),
-        "comparable_positions_total": position_matches,
-        "single_sided_missing_ratio": _rate(single_sided_missing, position_matches),
-        "logprob_coverage": _rate(logprob_positions, position_matches),
+        "comparable_positions_total": comparable,
+        "single_sided_missing_ratio": _rate(single_sided_missing, comparable),
+        "logprob_coverage": _rate(logprob_positions, comparable),
         "thresholds": report.thresholds.to_dict(),
         "verdict": report.verdict,
         "passed": report.passed,
@@ -854,7 +886,7 @@ def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
         f"| non-greedy exact match rate ({metrics['non_greedy_records']} record(s)) "
         f"| {_format_rate(metrics['non_greedy_exact_token_match_rate'])} |",
         f"| mean per-token match rate | {_format_rate(metrics['mean_token_match_rate'])} |",
-        f"| non-comparable positions (tokens differ) | {metrics['incomparable_positions']} |",
+        f"| non-comparable positions (token or prefix differs) | {metrics['incomparable_positions']} |",
         f"| max logprob delta | {_format_delta(metrics['max_logprob_delta'])} |",
         f"| mean logprob delta | {_format_delta(metrics['mean_logprob_delta'])} |",
         f"| parsed_ok rate | {_format_rate(metrics['parsed_ok_rate'])} |",
@@ -868,8 +900,8 @@ def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
         f"| missing ids | {_preview(report.missing_ids) if report.missing_ids else 'none'} |",
         f"| unexpected ids | {_preview(report.unexpected_ids) if report.unexpected_ids else 'none'} |",
         "",
-        "Logprob deltas are measured on comparable positions only: positions where the two runs",
-        "emitted different tokens are listed under 'Non-comparable positions' and never fail a run.",
+        "Only the shared prefix contributes logprob evidence. Later token matches still count",
+        "toward the exact match rate, even though their histories differ.",
         "",
         "## Records",
         "",
@@ -878,8 +910,8 @@ def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for diff in report.diffs:
-        comparable = f"{diff.position_matches} pos ({_format_rate(diff.comparable_ratio)} of {diff.position_total})"
-        coverage = f"{diff.logprob_positions}/{diff.position_matches} ({_format_rate(diff.logprob_coverage)})"
+        comparable = f"{diff.comparable_positions} pos ({_format_rate(diff.comparable_ratio)} of {diff.position_total})"
+        coverage = f"{diff.logprob_positions}/{diff.comparable_positions} ({_format_rate(diff.logprob_coverage)})"
         lines.append(
             f"| `{escape_token(diff.record_id)}` | {'yes' if diff.greedy else 'no'} "
             f"| {diff.tokens_a}/{diff.tokens_b} "
@@ -913,8 +945,8 @@ def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
         ]
         lines += [
             "",
-            "Tokens differ at these positions, so the two logprobs are not the same random variable;",
-            "the delta is skipped and the position never makes a run fail.",
+            "These positions differ in the chosen token or the preceding tokens.",
+            "Their logprobs are excluded from the comparison.",
         ]
     else:
         lines.append("Every aligned position carries the same token in both runs.")
@@ -1021,8 +1053,8 @@ def _require_optional_number(request: dict[str, Any], name: str, origin: str, in
     if value is None:
         return
     valid = isinstance(value, int) if integer else isinstance(value, (int, float))
-    if isinstance(value, bool) or not valid:
-        expected = "an integer" if integer else "a number"
+    if isinstance(value, bool) or not valid or (isinstance(value, float) and not math.isfinite(value)):
+        expected = "an integer" if integer else "a finite number"
         raise InputError(f"{origin}: {name!r} must be {expected} or null, got {value!r}")
 
 
@@ -1069,20 +1101,21 @@ def glm_mixed_cohorts() -> list[list[dict[str, Any]]]:
 
 def build_completion_payload(request: dict[str, Any], model: str, *, glm_mixed: bool = False) -> dict[str, Any]:
     """Turn one prompt entry into a ``/v1/completions`` request body."""
+    max_tokens = request.get("max_tokens")
     payload: dict[str, Any] = {
         "model": model,
         "prompt": request["prompt"],
-        "max_tokens": int(request.get("max_tokens", DEFAULT_MAX_TOKENS)),
+        "max_tokens": DEFAULT_MAX_TOKENS if max_tokens is None else int(max_tokens),
         "logprobs": LOGPROB_TOP_K,
         "return_tokens_as_token_ids": True,
         "return_token_ids": True,
     }
     if glm_mixed:
         payload.update(ignore_eos=True, logprobs=GLM_MIXED_LOGPROBS)
-    for name in ("temperature", "top_p"):
-        value = request.get(name)
-        if value is not None:
-            payload[name] = float(value)
+    temperature = request.get("temperature")
+    payload["temperature"] = GREEDY_TEMPERATURE if temperature is None else float(temperature)
+    if request.get("top_p") is not None:
+        payload["top_p"] = float(request["top_p"])
     for name in ("seed", "top_k"):
         value = request.get(name)
         if value is not None:
@@ -1101,17 +1134,20 @@ def extract_choice(response: dict[str, Any]) -> tuple[list[str], list[float | No
     logprobs = choice.get("logprobs") or {}
     if not isinstance(logprobs, dict):
         raise CollectError("completion logprobs must be an object")
-    raw_tokens = logprobs.get("tokens") or []
-    raw_values = logprobs.get("token_logprobs") or []
+    raw_tokens = logprobs.get("tokens")
+    raw_values = logprobs.get("token_logprobs")
     if not isinstance(raw_tokens, list) or not isinstance(raw_values, list):
         raise CollectError("completion tokens and token_logprobs must be lists")
+    if len(raw_values) > len(raw_tokens):
+        raise CollectError("completion contains more token_logprobs than tokens")
     tokens = [str(token) for token in raw_tokens]
     aligned: list[float | None] = [None] * len(tokens)
-    for position, value in enumerate(raw_values[: len(tokens)]):
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            if not math.isfinite(value):
-                raise CollectError(f"non-finite logprob at token {position}")
-            aligned[position] = float(value)
+    for position, value in enumerate(raw_values):
+        if value is None:
+            continue
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+            raise CollectError(f"invalid logprob at token {position}")
+        aligned[position] = float(value)
     return tokens, aligned, choice.get("finish_reason")
 
 
@@ -1177,23 +1213,14 @@ def collect_one(
             if "prompt_token_ids" in record and prompt_ids != record["prompt_token_ids"]:
                 raise CollectError("completion prompt_token_ids disagree with the submitted token IDs")
             record["prompt_token_ids"] = prompt_ids
-        if payload.get("ignore_eos"):
-            expected = payload["max_tokens"]
-            usage = record["usage"]
-            if (
-                not isinstance(usage, dict)
-                or usage.get("prompt_tokens") != len(payload["prompt"])
-                or usage.get("completion_tokens") != expected
-                or len(ids) != expected
-                or finish_reason != "length"
-            ):
-                raise CollectError(
-                    f"mixed completion length, usage or finish_reason mismatch: {finish_reason!r}, {usage!r}"
-                )
+        if issue := completion_length_error(record):
+            raise CollectError(issue)
         if not tokens:
             raise CollectError("response contained no tokens")
+        if finish_reason not in COMPLETION_FINISH_REASONS:
+            raise CollectError(f"unsuccessful or missing finish_reason {finish_reason!r}")
         record["parsed_ok"] = True
-    except (urllib.error.URLError, OSError, ValueError, CollectError, BrokenBarrierError) as exc:
+    except (urllib.error.URLError, HTTPException, OSError, ValueError, CollectError, BrokenBarrierError) as exc:
         record["error"] = f"{type(exc).__name__}: {exc}"
     if "client_start_ns" in record:
         record["client_finish_ns"] = time.monotonic_ns()
@@ -1359,7 +1386,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MIN_COMPARABLE_POSITIONS,
         help=(
-            "records with fewer token-equal (comparable) positions than this are inconclusive; "
+            "records with fewer tokens in the shared prefix are inconclusive; "
             "a single agreeing position is not evidence "
             f"(default: {DEFAULT_MIN_COMPARABLE_POSITIONS})"
         ),

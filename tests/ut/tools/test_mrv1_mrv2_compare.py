@@ -1,4 +1,5 @@
 import ast
+import http.client
 import json
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -387,6 +388,7 @@ def test_collect_dry_run_builds_payloads(
         [
             {"id": "p1", "prompt": "hello", "max_tokens": 8, "temperature": 0.0, "top_p": 0.9, "seed": 1234},
             {"id": "p2", "prompt": "world"},
+            {"id": "p3", "prompt": "default budget", "max_tokens": None, "temperature": None},
         ],
     )
     monkeypatch.delenv(ENV_VAR, raising=False)
@@ -410,7 +412,9 @@ def test_collect_dry_run_builds_payloads(
         "seed": 1234,
     }
     assert payloads[1]["payload"]["max_tokens"] == compare_tool.DEFAULT_MAX_TOKENS
+    assert payloads[2]["payload"]["max_tokens"] == compare_tool.DEFAULT_MAX_TOKENS
     assert "seed" not in payloads[1]["payload"]
+    assert payloads[1]["payload"]["temperature"] == payloads[2]["payload"]["temperature"] == 0.0
 
 
 def test_validate_record_rejects_non_finite_logprobs():
@@ -520,20 +524,36 @@ def test_prompt_set_is_replayable_by_collect():
         assert payload["prompt"] == request["prompt"]
 
 
-def test_non_greedy_divergence_skips_logprobs_of_that_position(tmp_path: Path):
-    # R1: the two runs emitted different tokens at position 1, so the two logprobs
-    # belong to different random variables and must not be compared.
+def test_non_greedy_divergence_skips_logprobs_from_that_position(tmp_path: Path):
     tokens_a = ["m", "n", "o"]
     tokens_b = ["m", "NN", "o"]
     records_a = [make_record("s1", tokens_a, [-0.1, -0.2, -0.3], backend="mrv1", temperature=0.7)]
-    records_b = [make_record("s1", tokens_b, [-0.1, -0.7, -0.3], backend="mrv2", temperature=0.7)]
+    records_b = [make_record("s1", tokens_b, [-0.1, -0.7, -2.3], backend="mrv2", temperature=0.7)]
 
     code, report = run_compare(tmp_path, *write_pair(tmp_path, records_a, records_b), "--min-exact-match-rate", "0.5")
 
     assert code == compare_tool.EXIT_OK
-    assert "non-comparable positions (tokens differ) | 1 |" in report
+    assert "non-comparable positions (token or prefix differs) | 2 |" in report
+    assert "| 66.67% | 1 pos (33.33% of 3) | 1/1 (100.00%) |" in report
     assert "| `s1` | 1 | `token_id:366` | `token_id:85582` |" in report
+    assert "| `s1` | 2 | `token_id:367` | `token_id:367` |" in report
     assert "## Verdict: PASS" in report
+
+
+@pytest.mark.parametrize("prefix,verdict", [(0, "INCONCLUSIVE"), (15, "INCONCLUSIVE"), (16, "PASS")])
+def test_only_shared_prefix_counts_as_logprob_evidence(tmp_path, prefix, verdict):
+    a = make_record("sample", ["a"] * 24, temperature=0.7)
+    b = make_record("sample", ["a"] * prefix + ["b"] + ["a"] * (23 - prefix), backend="mrv2", temperature=0.7)
+    b["logprobs"][-2:] = [None, -9.0]
+    report = compare_tool.compare_files(*write_pair(tmp_path, [a], [b]))
+    metrics = compare_tool.summarize(report)
+    assert report.verdict == verdict
+    assert metrics["exact_match_rate"] == 23 / 24
+    assert metrics["comparable_positions_total"] == prefix
+    assert metrics["incomparable_positions"] == 24 - prefix
+    assert metrics["logprob_coverage"] == (1.0 if prefix else None)
+    assert metrics["single_sided_missing_ratio"] == (0.0 if prefix else None)
+    assert metrics["max_logprob_delta"] == (0.0 if prefix else None)
 
 
 def test_same_token_position_over_threshold_still_fails(tmp_path: Path):
@@ -546,7 +566,7 @@ def test_same_token_position_over_threshold_still_fails(tmp_path: Path):
     assert code == compare_tool.EXIT_MISMATCH
     assert "logprob delta 0.500000 at position 1 exceeds" in report
     assert "comparable position(s) over threshold" in report
-    assert "non-comparable positions (tokens differ) | 0 |" in report
+    assert "non-comparable positions (token or prefix differs) | 0 |" in report
 
 
 def test_incomparable_positions_reach_the_json_report(tmp_path: Path):
@@ -624,17 +644,19 @@ def test_temperature_mismatch_fails_even_without_greedy_policy(tmp_path: Path):
     assert "temperature differs" in report
 
 
+@pytest.mark.parametrize("error", [urllib.error.URLError("connection refused"), http.client.IncompleteRead(b"{", 2)])
 def test_collect_request_failure_writes_out_and_exits_one(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture,
+    error: Exception,
 ):
     prompts = write_jsonl(tmp_path / "prompts.jsonl", [{"id": "p1", "prompt": "hello", "max_tokens": 8}])
     out = tmp_path / "collected.jsonl"
     monkeypatch.setenv(ENV_VAR, "0")
 
     def boom(*args, **kwargs):
-        raise urllib.error.URLError("connection refused")
+        raise error
 
     monkeypatch.setattr(compare_tool, "post_completion", boom)
 
@@ -649,7 +671,7 @@ def test_collect_request_failure_writes_out_and_exits_one(
     assert records[0]["parsed_ok"] is False
     assert records[0]["tokens"] == []
     assert records[0]["logprobs"] == []
-    assert "URLError" in records[0]["error"]
+    assert type(error).__name__ in records[0]["error"]
 
 
 def test_negative_max_logprob_delta_is_input_error(tmp_path: Path, capsys: pytest.CaptureFixture):
@@ -953,8 +975,9 @@ def test_single_sided_missing_one_of_a_thousand_fails(tmp_path: Path):
 
 def test_missing_ten_percent_drops_coverage_below_the_threshold(tmp_path: Path):
     """D1/D2: 10% both-missing evidence leaves coverage below 0.90 for a real sample."""
-    tokens_a = ["A", "B"] + [f"t{index}" for index in range(18)]
-    tokens_b = ["X", "Y"] + list(tokens_a[2:])
+    prefix = [f"t{index}" for index in range(18)]
+    tokens_a = prefix + ["A", "B"]
+    tokens_b = prefix + ["X", "Y"]
     logprobs_a = [-0.1] * 20
     logprobs_b = [-0.1] * 20
     for position in (2, 3):
@@ -1115,6 +1138,7 @@ def test_compare_tool_imports_only_the_standard_library():
         "concurrent",
         "dataclasses",
         "hashlib",
+        "http",
         "json",
         "math",
         "os",
@@ -1170,7 +1194,9 @@ def test_divergence_table_row_keeps_its_cells(tmp_path: Path):
     assert row.replace("\\|", "").count("|") == 5
 
 
-@pytest.mark.parametrize("reason_a,reason_b", [("stop", "length"), ("length", None), (None, None)])
+@pytest.mark.parametrize(
+    "reason_a,reason_b", [("stop", "length"), ("length", None), (None, None), ("abort", "abort"), ("error", "error")]
+)
 def test_terminal_finish_reasons_are_required_and_compared(tmp_path, reason_a, reason_b):
     a = {**make_record("p1", ["a"]), "finish_reason": reason_a}
     b = {**make_record("p1", ["a"], backend="mrv2"), "finish_reason": reason_b}
@@ -1179,19 +1205,45 @@ def test_terminal_finish_reasons_are_required_and_compared(tmp_path, reason_a, r
     assert "finish_reason" in report
 
 
+@pytest.mark.parametrize(
+    "reason,logprobs",
+    [("abort", [-0.1]), ("error", [-0.1]), (None, [-0.1]), ("stop", None), ("stop", [True]), ("stop", [-0.1, -1])],
+)
+def test_ordinary_collection_rejects_unsuccessful_or_malformed_completions(monkeypatch, reason, logprobs):
+    request = {"id": "ordinary", "prompt": "hello", "temperature": 0.0}
+    choice = {
+        "index": 0,
+        "finish_reason": reason,
+        "token_ids": [1],
+        "logprobs": {"tokens": ["token_id:1"], "token_logprobs": logprobs},
+    }
+    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: {"choices": [choice]})
+    payload = compare_tool.build_completion_payload(request, "model")
+    record = compare_tool.collect_one(request, payload, "baseline", "unused", 1)
+    assert not record["parsed_ok"] and "CollectError" in record["error"]
+
+
+def test_generated_unicode_separators_round_trip_in_jsonl(tmp_path):
+    rows = [{"id": "a", "text": "one\u2028two\u2029three\u0085four"}, {"id": "b", "text": "next"}]
+    archive = tmp_path / "collect.jsonl"
+    compare_tool.write_jsonl(archive, rows)
+    assert compare_tool.load_jsonl(archive) == rows
+
+
 @pytest.mark.parametrize("field", ["seed", "top_p", "top_k", "max_tokens"])
 def test_collected_sampling_parameters_reject_different_requests(tmp_path, monkeypatch, field):
     request = {"id": "p1", "prompt": "hello", "temperature": 0.7, "seed": -17, "top_p": 0.85, "top_k": 40}
     expected = {"temperature": 0.7, "seed": -17, "top_p": 0.85, "top_k": 40, "max_tokens": 128}
     response = {
+        "usage": {"completion_tokens": 1},
         "choices": [
             {
                 "index": 0,
-                "finish_reason": "length",
+                "finish_reason": "stop",
                 "token_ids": [17],
                 "logprobs": {"tokens": ["token_id:17"], "token_logprobs": [-0.5]},
             }
-        ]
+        ],
     }
     monkeypatch.setattr(compare_tool, "post_completion", lambda *_: response)
 
@@ -1405,6 +1457,30 @@ def test_invalid_or_unaligned_record_token_ids_cannot_pass(tmp_path, ids):
     assert "lacks valid token_ids aligned with tokens" in report
 
 
+@pytest.mark.parametrize(
+    "budget,reason,completion,prompt",
+    [(24, "length", 24, 2), (24, "length", 16, 2), (16, "stop", 17, 2), (15, "stop", 16, 2), (16, "stop", 16, 3)],
+)
+def test_ordinary_completion_rejects_inconsistent_counts(monkeypatch, budget, reason, completion, prompt):
+    request = {"id": "ordinary", "prompt": "hello", "max_tokens": budget}
+    payload = compare_tool.build_completion_payload(request, "model")
+    choice = {
+        "index": 0,
+        "finish_reason": reason,
+        "token_ids": [1] * 16,
+        "prompt_token_ids": [2, 3],
+        "logprobs": {"tokens": ["token_id:1"] * 16, "token_logprobs": [-0.1] * 16},
+    }
+    response = {"choices": [choice], "usage": {"completion_tokens": completion, "prompt_tokens": prompt}}
+    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: response)
+    record = compare_tool.collect_one(request, payload, "baseline", "unused", 1)
+    assert not record["parsed_ok"]
+    # Recheck archives collected by older versions of the tool.
+    record["parsed_ok"] = True
+    other = {**record, "backend": "candidate"}
+    assert compare_tool.compare_record(record, other, 0.01, True).failures
+
+
 @pytest.mark.parametrize("prompt_ids", [None, [100, 101]])
 def test_ordinary_collection_records_response_ids_without_treating_text_as_ids(monkeypatch, prompt_ids):
     request = {"id": "ordinary", "prompt": "hello", "temperature": 0.0, "max_tokens": 16, "seed": 1024}
@@ -1417,7 +1493,8 @@ def test_ordinary_collection_records_response_ids_without_treating_text_as_ids(m
         "token_ids": [94, 95],
         "logprobs": {"tokens": ["token_id:94", "token_id:95"], "token_logprobs": [-0.5, -0.25]},
     }
-    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: {"choices": [choice]})
+    response = {"choices": [choice], "usage": {"completion_tokens": 2, "prompt_tokens": 2}}
+    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: response)
 
     record = compare_tool.collect_one(request, payload, "mrv1", "unused", 1)
 

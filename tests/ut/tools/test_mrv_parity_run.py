@@ -20,8 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parent / "fixtures/mrv_legacy"
 GLM_DIR = "tests/e2e/cases/models/configs/GLM"
 DEPLOYMENT_CONFIG = f"{GLM_DIR}/deployment.yaml"
 PROMPTS = (
-    '{"id":"p1","prompt":"hello","max_tokens":4,"temperature":0}\n'
-    '{"id":"p2","prompt":"world","max_tokens":4,"temperature":0}\n'
+    '{"id":"p1","prompt":"hello","max_tokens":16,"temperature":0}\n'
+    '{"id":"p2","prompt":"world","max_tokens":16,"temperature":0}\n'
 )
 ENV_FIXTURE = """test_name: "fake"
 model: "org/model"
@@ -89,6 +89,11 @@ class FakeProcess:
         self.returncode: int | None = None
 
     def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout):
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("server", timeout)
         return self.returncode
 
     def kill(self) -> None:
@@ -348,6 +353,15 @@ def test_ports_follow_port_base_and_never_collide():
     assert len(ports) == 6
 
 
+@pytest.mark.parametrize("port", [-1, 0, 65535])
+def test_rehearse_rejects_invalid_port_range_before_launch(tmp_path, capsys, port):
+    data = tmp_path / "results"
+    code = parity.main(["rehearse", "--stub", "--port-base", str(port), "--data-dir", str(data)])
+    assert code == parity.EXIT_INPUT_ERROR
+    assert "--port-base" in capsys.readouterr().err
+    assert not data.exists()
+
+
 def test_resolver_fills_placeholders_from_the_variable_map():
     resolver = parity.VariableResolver({"PORT": "8000"}, {}, {})
     rendered, missing = resolver.expand("vllm serve org/model --port ${PORT}")
@@ -411,19 +425,41 @@ def test_parse_variables_rejects_shell_metacharacters():
             parity.parse_variables([bad])
 
 
-def test_stop_kills_group_when_leader_already_exited(tmp_path: Path):
-    """A shell that exits early must not hide children that ignore SIGTERM."""
+@pytest.mark.parametrize("from_handler", [False, True])
+def test_stop_kills_group_when_leader_already_exited(tmp_path: Path, from_handler):
+    """A shell that exits early must not hide the worker on either exit path."""
     if sys.platform == "win32":
         pytest.skip("POSIX process groups only")
     executor = parity.Executor()
     launch = executor.launch("sleep 30 &", tmp_path, {}, tmp_path / "server.log", None)
     pgid = parity.LIVE_GROUPS[launch.process.pid]
-    assert not parity._wait_process_group(pgid, 2.0), "the child must outlive the root shell"
-
-    executor.stop(launch, 1.0)
+    try:
+        assert launch.process.wait(timeout=2) == 0
+        assert parity._process_group_alive(pgid)
+        if from_handler:
+            parity.terminate_process_groups(grace=1)
+            assert not parity._process_group_alive(pgid)
+    finally:
+        executor.stop(launch, 1.0)
 
     assert not parity._process_group_alive(pgid)
     assert None not in parity.LIVE_PORTS
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_stop_reaps_a_cooperative_leader_before_escalating(tmp_path, monkeypatch):
+    executor = parity.Executor()
+    launch = executor.launch("exec sleep 30", tmp_path, {}, tmp_path / "server.log", None)
+    signals = []
+    send = parity._signal_process_group
+
+    def record(group, sig):
+        signals.append(sig)
+        send(group, sig)
+
+    monkeypatch.setattr(parity, "_signal_process_group", record)
+    assert executor.stop(launch, 2) == -parity.signal.SIGTERM
+    assert signals == [parity.signal.SIGTERM]
 
 
 def test_parse_variables_rejects_a_pair_without_a_name():
@@ -522,6 +558,8 @@ def test_rehearse_publishes_the_full_archive(tmp_path):
     assert "Traceback" not in (data / "mrv1" / "server.log").read_text(encoding="utf-8")
     for backend in parity.BACKENDS:
         assert manifest["backends"][backend]["collect_records"] == 2
+        rows = (data / backend / "collect.jsonl").read_text(encoding="utf-8").splitlines()
+        assert [len(json.loads(row)["token_ids"]) for row in rows] == [16, 16]
         assert manifest["backends"][backend]["log_sha256"]
     assert "PASS" in (data / "compare.md").read_text(encoding="utf-8")
 
@@ -1147,6 +1185,8 @@ def test_terminate_process_groups_uses_the_child_group_on_posix(tmp_path, monkey
     calls: list[tuple[int, int]] = []
 
     def fake_killpg(pgid, sig):
+        if sig == 0 and process.returncode is not None:
+            raise ProcessLookupError
         calls.append((pgid, sig))
         if sig == parity.signal.SIGTERM:
             process.returncode = 0
@@ -1302,6 +1342,29 @@ def test_reuse_dir_archives_both_reports(tmp_path, monkeypatch):
     manifest = read_manifest(plan)
     assert len(manifest["archived_compare"]) == 2
     assert any(path.endswith("compare.prev.json") for path in manifest["archived_compare"])
+
+
+def test_count_records_preserves_unicode_separators_in_responses(tmp_path):
+    records = tmp_path / "collect.jsonl"
+    records.write_text('{"text":"left\u2028right\u2029end"}\n\n{"text":"next"}\n', encoding="utf-8")
+    assert parity.count_records(records) == 2
+
+
+def test_reuse_dir_does_not_report_old_responses_after_gate_failure(tmp_path, monkeypatch):
+    no_http(monkeypatch)
+    plan = make_plan(tmp_path)
+    options = replace(make_options(tmp_path), reuse_dir=True)
+    assert parity.execute_config(plan, options, FakeExecutor()) == parity.EXIT_OK
+    for _ in range(2):
+        assert parity.execute_config(plan, options, FakeExecutor(gate_rc=1)) == parity.EXIT_INPUT_ERROR
+        assert read_manifest(plan)["backends"]["mrv1"]["collect"] is None
+    assert (plan.data_dir / "manifest.prev.json").is_file()
+    assert (plan.data_dir / "manifest.prev2.json").is_file()
+    for backend in parity.BACKENDS:
+        directory = plan.data_dir / backend
+        assert not (directory / "collect.jsonl").exists()
+        assert (directory / "collect.prev.jsonl").is_file()
+        assert (directory / "server.prev.log").is_file()
 
 
 def test_stop_skips_a_reaped_pid_on_windows(tmp_path, monkeypatch):
@@ -1462,6 +1525,15 @@ def test_unknown_listener_is_never_killed(monkeypatch, capsys):
     assert "outside this run" in err and "9999" in err
 
 
+def test_listener_that_exited_during_grace_is_not_signalled_again(monkeypatch):
+    killed = []
+    monkeypatch.setattr(parity, "is_windows", lambda: False)
+    monkeypatch.setattr(parity, "owned_listeners", lambda port: ([], [41]) if killed else ([41], []))
+    monkeypatch.setattr(parity.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    assert parity.kill_port_owners(24560)
+    assert killed == [(41, parity.signal.SIGTERM)]
+
+
 def test_handler_waits_grace_before_sigkill(monkeypatch):
     events: list[tuple[str, int, float]] = []
     started = time.monotonic()
@@ -1474,6 +1546,10 @@ def test_handler_waits_grace_before_sigkill(monkeypatch):
     process.pid = 123
 
     def fake_killpg(pgid, sig):
+        if sig == 0:
+            if process.returncode is not None:
+                raise ProcessLookupError
+            return
         events.append(("signal", sig, time.monotonic() - started))
         if sig == parity.FORCE_KILL_SIGNAL:
             process.returncode = -9
@@ -1574,6 +1650,25 @@ def test_handle_termination_sigint_records_and_aborts(monkeypatch):
     assert parity.SIGNAL_ABORT_REASON == "terminated by SIGINT"
     assert "SIGINT" in str(excinfo.value)
     assert cleaned == [True]
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("base_url", "http://127.0.0.1:17999"),
+        ("health_url", "http://localhost:17999/health"),
+        ("base_url", "http://other-host:${PORT}"),
+        ("health_url", "http://127.0.0.1:65536/health"),
+    ],
+)
+def test_endpoints_must_match_the_launched_server(tmp_path, monkeypatch, option, value):
+    no_http(monkeypatch)
+    executor = FakeExecutor()
+    options = replace(make_options(tmp_path), **{option: value})
+    plan = make_plan(tmp_path)
+    assert parity.execute_config(plan, options, executor) == parity.EXIT_INPUT_ERROR
+    assert "--" + option.replace("_", "-") in read_manifest(plan)["abort_reason"]
+    assert not executor.launches
 
 
 def test_health_url_without_a_scheme_is_rejected_before_launch(tmp_path, monkeypatch, capsys):
@@ -1796,31 +1891,19 @@ def test_current_main_cannot_launch_a_historical_comparison(tmp_path, capsys):
     assert not (tmp_path / "results").exists()
 
 
-def historical_layout(tmp_path):
+def historical_layout(
+    tmp_path, monkeypatch, *, plugin=parity.HISTORICAL_REPO_COMMIT, upstream=parity.HISTORICAL_VLLM_COMMIT
+):
     runner = tmp_path / "vllm_ascend/worker/v1/model_runner.py"
     runner.parent.mkdir(parents=True)
     runner.write_text("# fixture\n")
+    monkeypatch.setattr(parity, "git_head", {tmp_path: plugin, tmp_path / "upstream": upstream}.get)
     return tmp_path
 
 
 def test_historical_runtime_rejects_another_revision(tmp_path, monkeypatch):
-    root = historical_layout(tmp_path)
-    monkeypatch.setattr(parity, "git_head", lambda path: "another-commit")
+    root = historical_layout(tmp_path, monkeypatch, plugin="another-commit")
     with pytest.raises(parity.InputError, match=parity.HISTORICAL_REPO_COMMIT):
-        parity.validate_historical_runtime(root)
-
-
-def test_historical_runtime_rejects_dirty_sources(tmp_path, monkeypatch):
-    root = historical_layout(tmp_path)
-    monkeypatch.setattr(
-        parity,
-        "git_head",
-        lambda path: parity.HISTORICAL_REPO_COMMIT if path == root else parity.HISTORICAL_VLLM_COMMIT,
-    )
-    monkeypatch.setattr(
-        parity.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, " M runtime.py", "")
-    )
-    with pytest.raises(parity.InputError, match="sources must be clean"):
         parity.validate_historical_runtime(root)
 
 
@@ -1833,12 +1916,7 @@ def test_historical_runtime_rejects_dirty_sources(tmp_path, monkeypatch):
     ],
 )
 def test_historical_runtime_rejects_mismatched_python(tmp_path, monkeypatch, version, source, returncode):
-    root = historical_layout(tmp_path)
-    monkeypatch.setattr(
-        parity,
-        "git_head",
-        lambda path: parity.HISTORICAL_REPO_COMMIT if path == root else parity.HISTORICAL_VLLM_COMMIT,
-    )
+    root = historical_layout(tmp_path, monkeypatch)
 
     def probe(argv, **kwargs):
         if argv[0] == "git":
@@ -1853,18 +1931,20 @@ def test_historical_runtime_rejects_mismatched_python(tmp_path, monkeypatch, ver
         parity.validate_historical_runtime(root)
 
 
-def test_historical_runtime_probes_the_selected_checkout(tmp_path, monkeypatch):
-    root = historical_layout(tmp_path)
+@pytest.mark.parametrize("dirty_package", [None, "vllm_ascend", "vllm"])
+def test_historical_runtime_probes_the_selected_checkout(tmp_path, monkeypatch, dirty_package):
+    root = historical_layout(tmp_path, monkeypatch)
     extension = root / "vllm_ascend" / f"vllm_ascend_C{parity.EXTENSION_SUFFIXES[0]}"
     extension.write_bytes(b"fixture")
-    monkeypatch.setattr(
-        parity,
-        "git_head",
-        lambda path: parity.HISTORICAL_REPO_COMMIT if path == root else parity.HISTORICAL_VLLM_COMMIT,
-    )
     calls = []
 
     def probe(argv, **kwargs):
+        if argv[0] == "git":
+            checkout = Path(argv[2])
+            package = {root: "vllm_ascend", root / "upstream": "vllm"}[checkout]
+            assert argv[argv.index("--") + 1 :] == [package, "csrc"]
+            status = f" M {package}/runtime.py" if package == dirty_package else ""
+            return subprocess.CompletedProcess(argv, 0, status, "")
         calls.append((argv, kwargs))
         payload = {
             "vllm_version": "0.33.0+cpu",
@@ -1874,9 +1954,13 @@ def test_historical_runtime_probes_the_selected_checkout(tmp_path, monkeypatch):
             "torch_npu_version": "2.10.0.post7",
             "native_extension": str(extension),
         }
-        return subprocess.CompletedProcess(argv, 0, "" if argv[0] == "git" else json.dumps(payload), "")
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
 
     monkeypatch.setattr(parity.subprocess, "run", probe)
+    if dirty_package:
+        with pytest.raises(parity.InputError, match=f"{dirty_package} runtime sources must be clean"):
+            parity.validate_historical_runtime(root)
+        return
     assert parity.validate_historical_runtime(root) == {"path": str(extension), "sha256": parity.sha256_file(extension)}
     argv, kwargs = calls[-1]
     assert argv[0] == sys.executable
@@ -1884,12 +1968,44 @@ def test_historical_runtime_probes_the_selected_checkout(tmp_path, monkeypatch):
     assert kwargs["env"]["PYTHONPATH"].split(os.pathsep)[0] == str(root)
 
 
-def test_historical_server_uses_selected_interpreter_and_plugin(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "torch_version,torch_npu_version,error",
+    [
+        ("2.10.0+cpu", "2.10.0.post7", None),
+        ("2.9.0", "2.10.0.post7", "--torch-version"),
+        ("2.10.0+cpu", "2.10.0.post6", "--torch-npu-version"),
+    ],
+)
+def test_historical_server_uses_selected_runtime(
+    tmp_path, monkeypatch, capsys, torch_version, torch_npu_version, error
+):
     no_http(monkeypatch)
     plan = make_plan(tmp_path)
-    options = replace(make_options(tmp_path), repo_root=REPO_ROOT)
     executor = FakeExecutor()
-    assert parity.execute_config(plan, options, executor) == parity.EXIT_OK
+    monkeypatch.setattr(parity, "Executor", lambda: executor)
+    monkeypatch.setattr(parity, "validate_historical_runtime", lambda root: None)
+    monkeypatch.setattr(parity, "load_plans", lambda *args: ([plan], []))
+    monkeypatch.setattr(parity, "report_residual_servers", lambda ports: True)
+    args = parity.build_parser().parse_args(
+        [
+            "run",
+            f"--repo-root={REPO_ROOT}",
+            f"--configs={plan.slug}",
+            f"--dest={tmp_path / 'configs'}",
+            f"--data-dir={plan.data_dir}",
+            "--model-revision=test-revision",
+            "--cann-version=9.2.1",
+            f"--torch-version={torch_version}",
+            f"--torch-npu-version={torch_npu_version}",
+        ]
+    )
+    result = parity.run_real(args)
+    if error:
+        assert result == parity.EXIT_INPUT_ERROR
+        assert error in capsys.readouterr().err
+        assert not executor.launches and not plan.data_dir.exists()
+        return
+    assert result == parity.EXIT_OK
     assert all(
         command.startswith(shlex.quote(sys.executable) + " -m vllm.entrypoints.cli.main serve ")
         for command, _ in executor.launches
@@ -1897,6 +2013,8 @@ def test_historical_server_uses_selected_interpreter_and_plugin(tmp_path, monkey
     assert all(env["PYTHONPATH"].split(os.pathsep)[0] == str(REPO_ROOT) for env in executor.launch_envs)
     manifest = read_manifest(plan)
     assert manifest["vllm_release_tag"] == "v0.33.0"
+    assert manifest["torch_version"] == torch_version
+    assert manifest["torch_npu_version"] == torch_npu_version
     assert all(
         backend["child_env_subset"]["PYTHONPATH"].split(os.pathsep)[0] == str(REPO_ROOT)
         for backend in manifest["backends"].values()
@@ -1922,7 +2040,8 @@ def test_pythonpath_cannot_override_historical_plugin_selection():
     ],
 )
 def test_historical_runtime_rejects_false_release_identity(tmp_path, monkeypatch, mismatch, message):
-    root = historical_layout(tmp_path)
+    upstream = "verified-main-with-stale-release-metadata" if mismatch == "upstream" else parity.HISTORICAL_VLLM_COMMIT
+    root = historical_layout(tmp_path, monkeypatch, upstream=upstream)
     identity = {
         "vllm_version": "0.33.0",
         "plugin": str(root / "vllm_ascend/__init__.py"),
@@ -1943,13 +2062,6 @@ def test_historical_runtime_rejects_false_release_identity(tmp_path, monkeypatch
         identity["native_extension"] = str(external if mismatch == "external" else native)
     elif mismatch not in ("upstream", "native_extension"):
         identity[mismatch] = "another-version"
-    monkeypatch.setattr(
-        parity,
-        "git_head",
-        lambda path: parity.HISTORICAL_REPO_COMMIT
-        if path == root
-        else ("verified-main-with-stale-release-metadata" if mismatch == "upstream" else parity.HISTORICAL_VLLM_COMMIT),
-    )
     monkeypatch.setattr(
         parity.subprocess,
         "run",
