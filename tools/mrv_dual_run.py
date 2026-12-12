@@ -113,12 +113,13 @@ FALSY_RUNNER_VALUES = frozenset({"0", "false", "off", "no"})
 LITERAL_BLOCK_INDICATOR = "|"
 FOLDED_BLOCK_INDICATOR = ">"
 EXAMPLES = """examples:
-  python tools/mrv_dual_run.py discover
-  python tools/mrv_dual_run.py plan --dest /tmp/mrv-dual --print-only
-  python tools/mrv_dual_run.py plan --dest /tmp/mrv-dual
+  legacy_checkout=/path/to/vllm-ascend-25718-history
+  python tools/mrv_dual_run.py discover --repo-root "$legacy_checkout"
+  python tools/mrv_dual_run.py plan --repo-root "$legacy_checkout" --dest /tmp/mrv-dual --print-only
+  python tools/mrv_dual_run.py plan --repo-root "$legacy_checkout" --dest /tmp/mrv-dual
   python tools/mrv_dual_run.py rewrite --src <yaml> --dest /tmp/mrv-dual/single --value 0
   python tools/mrv_dual_run.py verify-log --log server.log --expect mrv1
-  python tools/mrv_dual_run.py manifest --out manifest.json --backend-expected mrv1 --server-log server.log
+  python tools/mrv_dual_run.py manifest --repo-root "$legacy_checkout" --out manifest.json --server-log server.log
 """
 
 

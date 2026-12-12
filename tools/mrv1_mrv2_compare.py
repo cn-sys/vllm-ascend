@@ -361,11 +361,10 @@ def completion_length_error(record: dict[str, Any]) -> str | None:
     params = record.get("sampling_params", {})
     budget = params.get("max_tokens")
     count = len(record["tokens"])
-    if budget is not None:
-        if type(budget) is not int or budget <= 0 or count > budget:
-            return "completion exceeds or has an invalid max_tokens budget"
-        if record["finish_reason"] == "length" and count != budget:
-            return "completion stopped at length before reaching max_tokens"
+    # A server can cap a regular request at the remaining context length.
+    # Only the mixed workload requires its full fixed output budget.
+    if budget is not None and (type(budget) is not int or budget <= 0 or count > budget):
+        return "completion exceeds or has an invalid max_tokens budget"
     if params.get("ignore_eos") and (count != budget or record["finish_reason"] != "length"):
         return "fixed-length completion did not finish at its token budget"
     if "usage" in record:
@@ -376,13 +375,18 @@ def completion_length_error(record: dict[str, Any]) -> str | None:
             or usage["completion_tokens"] != count
         ):
             return "usage.completion_tokens disagrees with generated token IDs"
+        received = usage.get("prompt_tokens")
+        if "prompt_tokens" in usage and (type(received) is not int or received < 0):
+            return "usage.prompt_tokens is not a nonnegative integer"
         prompt = record.get("prompt_token_ids")
-        if prompt is not None and (
-            not valid_token_ids(prompt)
-            or type(usage.get("prompt_tokens")) is not int
-            or usage["prompt_tokens"] != len(prompt)
-        ):
+        if prompt is not None and (not valid_token_ids(prompt) or received != len(prompt)):
             return "usage.prompt_tokens disagrees with prompt_token_ids"
+        if (
+            received is not None
+            and "total_tokens" in usage
+            and (type(usage["total_tokens"]) is not int or usage["total_tokens"] != received + count)
+        ):
+            return "usage.total_tokens disagrees with prompt and completion counts"
     return None
 
 
@@ -544,6 +548,13 @@ def compare_record(
         prompt_a, prompt_b = record_a.get("prompt_token_ids"), record_b.get("prompt_token_ids")
         if not valid_token_ids(prompt_a) or not valid_token_ids(prompt_b) or prompt_a != prompt_b:
             failures.append(f"{record_id}: prompt_token_ids differ, are invalid or are missing on one side")
+    usage_a, usage_b = record_a.get("usage"), record_b.get("usage")
+    if (
+        isinstance(usage_a, dict)
+        and isinstance(usage_b, dict)
+        and usage_a.get("prompt_tokens") != usage_b.get("prompt_tokens")
+    ):
+        failures.append(f"{record_id}: usage.prompt_tokens differs between runs")
     if (record_a["backend"], record_b["backend"]) not in BACKEND_PAIRS:
         failures.append(
             f"{record_id}: expected backend mrv1 in --a and mrv2 in --b, or baseline in --a and candidate in --b, got "

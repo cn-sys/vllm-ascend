@@ -1469,27 +1469,50 @@ def test_invalid_or_unaligned_record_token_ids_cannot_pass(tmp_path, ids):
 
 
 @pytest.mark.parametrize(
-    "budget,reason,completion,prompt",
-    [(24, "length", 24, 2), (24, "length", 16, 2), (16, "stop", 17, 2), (15, "stop", 16, 2), (16, "stop", 16, 3)],
+    "budget,reason,completion,prompt,valid",
+    [
+        (24, "length", 24, 2, False),
+        (24, "length", 16, 8176, True),  # context limit of 8192
+        (16, "stop", 17, 2, False),
+        (15, "stop", 16, 2, False),
+        (16, "stop", 16, 3, False),
+    ],
 )
-def test_ordinary_completion_rejects_inconsistent_counts(monkeypatch, budget, reason, completion, prompt):
+def test_ordinary_completion_checks_budget_and_usage(monkeypatch, budget, reason, completion, prompt, valid):
     request = {"id": "ordinary", "prompt": "hello", "max_tokens": budget}
     payload = compare_tool.build_completion_payload(request, "model")
     choice = {
         "index": 0,
         "finish_reason": reason,
         "token_ids": [1] * 16,
-        "prompt_token_ids": [2, 3],
+        "prompt_token_ids": [2] * (8176 if valid else 2),
         "logprobs": {"tokens": ["token_id:1"] * 16, "token_logprobs": [-0.1] * 16},
     }
     response = {"choices": [choice], "usage": {"completion_tokens": completion, "prompt_tokens": prompt}}
     monkeypatch.setattr(compare_tool, "post_completion", lambda *_: response)
     record = compare_tool.collect_one(request, payload, "baseline", "unused", 1)
-    assert not record["parsed_ok"]
+    assert record["parsed_ok"] is valid
     # Recheck archives collected by older versions of the tool.
     record["parsed_ok"] = True
     other = {**record, "backend": "candidate"}
-    assert compare_tool.compare_record(record, other, 0.01, True).failures
+    assert bool(compare_tool.compare_record(record, other, 0.01, True).failures) is not valid
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"prompt_tokens": 3},
+        {"prompt_tokens": True},
+        {"prompt_tokens": -1},
+        {"prompt_tokens": 2, "total_tokens": 20},
+    ],
+)
+def test_prompt_usage_checked_even_without_prompt_ids(usage):
+    a = make_record("same-text", ["a"] * 16)
+    a["usage"] = {"prompt_tokens": 2, "completion_tokens": 16}
+    b = {**a, "backend": "mrv2", "usage": {"completion_tokens": 16, **usage}}
+    diff = compare_tool.compare_record(a, b, 0.05, True)
+    assert any("usage." in failure for failure in diff.failures)
 
 
 @pytest.mark.parametrize("prompt_ids", [None, [100, 101]])

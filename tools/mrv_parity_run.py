@@ -205,12 +205,14 @@ LIVE_GROUPS: dict[int, int] = {}
 SERVER_ROOTS: set[int] = set()
 SERVER_PGIDS: set[int] = set()
 MAX_STUB_TOKENS = len(STUB_PROMPT_TOKENS)
-EXAMPLES = """examples:
+EXAMPLES = r"""examples:
   python tools/mrv_parity_run.py rehearse --stub --data-dir /tmp/t4rehearse
-  python tools/mrv_parity_run.py run --configs GLM-5.2-W8A8C8-MTP-A5-dual-nodes --dest /tmp/t4dest \
-      --data-dir /tmp/t4data --dry-run
-  python tools/mrv_parity_run.py run --configs <config> --dest /tmp/t4dest --data-dir /tmp/t4data \
-      --model-revision <revision> --cann-version <version> --torch-version <version> --torch-npu-version <version>
+  legacy_checkout=/path/to/vllm-ascend-25718-history
+  python tools/mrv_parity_run.py run --repo-root "$legacy_checkout" \
+      --configs GLM5_1-W4A8-A2-MRV-prefill-replay --var GLM51_CHECKPOINT=/path/to/GLM-5.1-w4a8 \
+      --dest /tmp/t4dest --data-dir /tmp/t4data --dry-run
+
+See docs/source/tutorials/models/GLM5.md for the pinned checkout and full hardware run.
 """
 
 
