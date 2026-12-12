@@ -22,6 +22,9 @@ import torch
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.states import RequestState
 
+# Triton-Ascend flattens both launch dimensions into coreDim.
+_MAX_GRID_SIZE = 65535
+
 
 class AscendRequestState(RequestState):
     """Request state for Ascend NPUs."""
@@ -108,27 +111,46 @@ class AscendFusedRequestState(AscendRequestState):
         if not groups:
             return
 
-        count = len(groups)
-        # Keep all four descriptor views and the payload 16-byte aligned.
-        stride = ((count + 3) // 4) * 4
-        payload_start = 4 * stride
-        host = np.zeros(payload_start + content_size, dtype=np.int32)
-        descriptors = host[:payload_start].reshape(4, stride)
-        descriptors[:, :count] = (groups, indices, starts, ends)
-        np.concatenate(chunks, out=host[payload_start:], casting="unsafe")
-        device = async_tensor_h2d(host, device=self.device, dtype=torch.int32)
-        d_groups, d_indices, d_starts, d_ends = device[:payload_start].view(4, stride).unbind(0)
-        _apply_write_kernel[(count, _num_write_chunks(max_len))](
-            self._request_table_ptrs,
-            self._request_table_strides,
-            d_indices,
-            d_starts,
-            device[payload_start:],
-            d_ends,
-            d_groups,
-            BLOCK_SIZE=_WRITE_BLOCK_SIZE,
-            MULTI_GROUP=True,
-        )
+        # Admission can stage the entire prompt even with chunked prefill.
+        # Limit the flattened grid, rebasing cumulative lengths per launch.
+        blocks = _num_write_chunks(max_len)
+        rows_per_launch = _MAX_GRID_SIZE // blocks
+        if not rows_per_launch:
+            raise ValueError(f"A single staged write requires {blocks} Triton blocks")
+        flat = None
+        if len(groups) > rows_per_launch:
+            flat = np.concatenate(chunks, dtype=np.int32, casting="unsafe")
+        offset = 0
+        for first in range(0, len(groups), rows_per_launch):
+            stop = min(first + rows_per_launch, len(groups))
+            rows = slice(first, stop)
+            count = stop - first
+            # Keep all four descriptor views and the payload 16-byte aligned.
+            stride = ((count + 3) // 4) * 4
+            payload_start = 4 * stride
+            end = ends[stop - 1]
+            host = np.zeros(payload_start + end - offset, dtype=np.int32)
+            descriptors = host[:payload_start].reshape(4, stride)
+            descriptors[:, :count] = (groups[rows], indices[rows], starts[rows], ends[rows])
+            if flat is None:
+                np.concatenate(chunks, out=host[payload_start:], casting="unsafe")
+            else:
+                descriptors[3, :count] -= offset
+                host[payload_start:] = flat[offset:end]
+            offset = end
+            device = async_tensor_h2d(host, device=self.device, dtype=torch.int32)
+            d_groups, d_indices, d_starts, d_ends = device[:payload_start].view(4, stride).unbind(0)
+            _apply_write_kernel[(count, blocks)](
+                self._request_table_ptrs,
+                self._request_table_strides,
+                d_indices,
+                d_starts,
+                device[payload_start:],
+                d_ends,
+                d_groups,
+                BLOCK_SIZE=_WRITE_BLOCK_SIZE,
+                MULTI_GROUP=True,
+            )
         for table in self._fused_tables:
             table.clear_staged_writes()
         self._dirty_length_slots.clear()

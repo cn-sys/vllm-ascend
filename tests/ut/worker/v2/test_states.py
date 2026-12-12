@@ -57,6 +57,8 @@ def test_fused_request_state_uploads_one_buffer_with_resumed_tokens(monkeypatch)
 
     class ApplyWrites:
         def __getitem__(self, grid):
+            assert grid[0] * grid[1] <= 65535
+
             def execute(ptrs, strides, indices, starts, contents, ends, groups, **kwargs):
                 assert kwargs["MULTI_GROUP"]
                 assert all(view.data_ptr() % 16 == 0 for view in (indices, starts, contents, ends, groups))
@@ -112,3 +114,20 @@ def test_fused_request_state_uploads_one_buffer_with_resumed_tokens(monkeypatch)
     assert state.all_token_ids.gpu[slot, :8].tolist() == [2, 4, 6, 8, 10, 12, 14, 16]
     assert copies.call_count == 3
     assert all(not table._staged_chunks() for table in state._fused_tables)
+
+    # 5 x 256 descriptors and one 64-block prompt exceed a flat 65535 grid.
+    # Force an unaligned payload boundary between the two launches.
+    state = AscendFusedRequestState(256, 65537, 8192, 0, 128, torch.device("cpu"))
+    targets = (state.total_len, state.all_token_ids, state.num_computed_tokens, state.prompt_len, state.prefill_len)
+    buffers.update((item.gpu.data_ptr(), item.gpu) for item in targets)
+    for i in range(255):
+        state.add_request(str(i), 1, [i % 128], 0, 1)
+    state.add_request("long", 65536, [37] * 65536, 0, 1)
+    copies.reset_mock()
+    state.apply_staged_writes()
+    assert copies.call_count == 2
+    idx = state.req_id_to_index["long"]
+    assert state.prompt_len.gpu[idx] == state.prefill_len.gpu[idx] == 65536
+    assert state.all_token_ids.gpu[idx, 65535] == 37
+    assert torch.equal(state.prompt_len.gpu, state.prompt_len.cpu)
+    assert torch.equal(state.prefill_len.gpu, state.prefill_len.cpu)
