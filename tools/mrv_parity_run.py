@@ -1159,6 +1159,18 @@ def execute_backend(
     if port_is_open(run.port):
         raise Aborted(f"port {run.port} is already in use before the {run.backend} server starts")
     env = {**os.environ, **overrides, **options.variables}
+
+    def run_child(stage: str, argv: list[str], timeout: float) -> CommandResult:
+        try:
+            result = executor.run(argv, options.runtime_root, env, timeout)
+        except subprocess.TimeoutExpired as exc:
+            record_command(
+                records, stage, run.backend, argv, options.runtime_root, overrides, None, timeout_s=exc.timeout
+            )
+            raise Aborted(f"{run.backend} {stage} timed out after {exc.timeout:g}s") from exc
+        record_command(records, stage, run.backend, argv, options.runtime_root, overrides, result)
+        return result
+
     launch: Launch | None = None
     log_path = run.log_path
     try:
@@ -1172,27 +1184,12 @@ def execute_backend(
             health_url, launch.process, run.readiness_timeout or DEFAULT_READINESS_TIMEOUT
         )
         gate_argv = [sys.executable, str(DUAL_TOOL), "verify-log", "--log", str(log_path), "--expect", run.backend]
-        gate = executor.run(gate_argv, options.runtime_root, env, GATE_TIMEOUT_SECONDS)
-        record_command(records, "verify-log", run.backend, gate_argv, options.runtime_root, overrides, gate)
+        gate = run_child("verify-log", gate_argv, GATE_TIMEOUT_SECONDS)
         run.gate_stdout = gate.stdout.strip() or None
         if gate.returncode != 0:
             detail = (gate.stderr or gate.stdout).strip() or tail_of(log_path)
             raise Aborted(f"{run.backend} log gate failed with {gate.returncode}: {detail}")
-        try:
-            collected = executor.run(run.collect_argv, options.runtime_root, env, options.collect_timeout)
-        except subprocess.TimeoutExpired as exc:
-            record_command(
-                records,
-                "collect",
-                run.backend,
-                run.collect_argv,
-                options.runtime_root,
-                overrides,
-                None,
-                timeout_s=exc.timeout,
-            )
-            raise Aborted(f"{run.backend} collect timed out after {exc.timeout:g}s") from exc
-        record_command(records, "collect", run.backend, run.collect_argv, options.runtime_root, overrides, collected)
+        collected = run_child("collect", run.collect_argv, options.collect_timeout)
         run.collect_exit = collected.returncode
         if collected.returncode != 0:
             raise Aborted(f"{run.backend} collect failed with {collected.returncode}: {collected.stderr.strip()}")
@@ -1330,32 +1327,10 @@ def build_manifest(
     manifest["compare_reports"] = compare.get("reports", {})
     manifest["compare_note"] = compare.get("note")
     if manifest["compare_exit"] is None:
-        # Only this plan's commands count; a shared log must not leak another
-        # plan's compare result, and a failed json run must not look like a 0.
-        prefix = str(plan.data_dir)
-
-        def plan_compare_record(suffix: str) -> dict[str, Any] | None:
-            for record in records:
-                if record["stage"] != "compare":
-                    continue
-                if not any(str(argument).startswith(prefix) for argument in record["argv"]):
-                    continue
-                if any(str(argument).endswith(suffix) for argument in record["argv"]):
-                    return record
-            return None
-
-        md_record = plan_compare_record("compare.md")
-        json_record = plan_compare_record("compare.json")
-        if md_record is None:
-            manifest["compare_note"] = "compare did not run for this plan"
-        elif not (plan.data_dir / "compare.md").is_file():
-            manifest["compare_note"] = "compare produced no compare.md for this plan"
-        elif json_record is None or not (plan.data_dir / "compare.json").is_file():
-            manifest["compare_note"] = "compare produced no compare.json for this plan"
-        elif json_record["returncode"] not in COMPARE_VERDICTS:
-            manifest["compare_note"] = "compare json run failed; compare_exit left null"
-        else:
-            manifest["compare_exit"] = md_record["returncode"]
+        # Only run_compare can establish a verdict, once both formats agree.
+        output = str(plan.data_dir / "compare.md")
+        started = any(row["stage"] == "compare" and output in row["argv"] for row in records)
+        manifest["compare_note"] = abort_reason if started else "compare did not run for this plan"
     manifest["run_mode"] = plan.run_mode
     manifest["warning"] = STUB_WARNING if plan.run_mode == "stub" else None
     manifest["identity_source"] = (
@@ -1504,7 +1479,7 @@ def execute_config(
                 )
             return EXIT_OK
         compare = run_compare(plan, options, executor, records)
-    except (Aborted, InputError, SignalAbort) as exc:
+    except (Aborted, InputError, SignalAbort, OSError, subprocess.SubprocessError) as exc:
         abort_reason = str(exc)
         if isinstance(exc, SignalAbort) and SIGNAL_ABORT_REASON:
             abort_reason = SIGNAL_ABORT_REASON

@@ -281,6 +281,8 @@ def test_parsed_ok_false_fails(tmp_path: Path):
 
     assert code == compare_tool.EXIT_MISMATCH
     assert "parsed_ok is false" in report
+    assert "Token evidence is missing" in report
+    assert "| greedy exact match rate (1 record(s)) | 0.00% |" in report
 
 
 def test_id_present_in_only_one_run_fails(tmp_path: Path):
@@ -774,6 +776,8 @@ def test_empty_tokens_are_inconclusive(tmp_path: Path):
 
     assert code == compare_tool.EXIT_INPUT_ERROR
     assert "both runs produced no tokens" in report
+    assert "| exact token match rate | 0.00% |" in report
+    assert "No tokens could be aligned." in report
     assert "## Verdict: INCONCLUSIVE" in report
 
 

@@ -536,7 +536,7 @@ def compare_record(
     ids_a = comparison_tokens(record_a, "--a", failures)
     ids_b = comparison_tokens(record_b, "--b", failures)
     tokens_a, tokens_b = ids_a or [], ids_b or []
-    exact_tokens = ids_a is not None and ids_b is not None and ids_a == ids_b
+    exact_tokens = bool(ids_a) and ids_a == ids_b
     greedy = is_greedy(record_a) and is_greedy(record_b)
     parsed_ok = bool(record_a["parsed_ok"]) and bool(record_b["parsed_ok"])
     position_total = max(len(record_a["tokens"]), len(record_b["tokens"]))
@@ -587,7 +587,7 @@ def compare_record(
     divergence_at: int | None = None
     fragment_a = ""
     fragment_b = ""
-    if not exact_tokens and ids_a is not None and ids_b is not None:
+    if ids_a is not None and ids_b is not None and ids_a != ids_b:
         divergence_at = first_divergence(tokens_a, tokens_b)
         fragment_a = token_fragment(tokens_a, divergence_at)
         fragment_b = token_fragment(tokens_b, divergence_at)
@@ -924,7 +924,7 @@ def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
             f"| {_format_delta(diff.max_logprob_delta)} | {'yes' if diff.parsed_ok else 'no'} | {diff.verdict} |"
         )
     lines += ["", "## Token divergences", ""]
-    divergent = [diff for diff in report.diffs if not diff.exact_tokens]
+    divergent = [diff for diff in report.diffs if diff.divergence_at is not None]
     if divergent:
         lines += ["| id | first divergence | a fragment | b fragment |", "|---|---|---|---|"]
         lines += [
@@ -937,6 +937,8 @@ def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
                 "",
                 "Greedy records must match exactly; non-greedy records are judged by --min-exact-match-rate.",
             ]
+    elif not report.diffs or any(not diff.exact_tokens for diff in report.diffs):
+        lines.append("Token evidence is missing for one or more records.")
     else:
         lines.append("No token divergence between the two runs.")
     lines += ["", "## Non-comparable positions", ""]
@@ -953,8 +955,10 @@ def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
             "These positions differ in the chosen token or the preceding tokens.",
             "Their logprobs are excluded from the comparison.",
         ]
-    else:
+    elif metrics["comparable_positions_total"]:
         lines.append("Every aligned position carries the same token in both runs.")
+    else:
+        lines.append("No tokens could be aligned.")
     lines += ["", "## Failed records", ""]
     failed = [diff for diff in report.diffs if diff.verdict == VERDICT_FAIL]
     if failed:

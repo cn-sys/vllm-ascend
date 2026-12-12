@@ -260,6 +260,35 @@ def test_gate_runs_before_collect_for_each_backend(tmp_path, monkeypatch):
     assert executor.calls == ["verify-log", "collect", "verify-log", "collect", "compare", "compare"]
 
 
+def test_log_timeout_stops_server_and_writes_manifest(tmp_path, monkeypatch):
+    no_http(monkeypatch)
+    plan = make_plan(tmp_path)
+    executor = FakeExecutor()
+
+    def expire(argv, cwd, env, timeout):
+        assert executor.stage_of(argv) == "verify-log"
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr(executor, "run", expire)
+    assert parity.execute_config(plan, make_options(tmp_path), executor) == parity.EXIT_INPUT_ERROR
+    assert executor.stops == 1
+    manifest = read_manifest(plan)
+    assert "verify-log timed out" in manifest["abort_reason"]
+    assert manifest["commands"][-1]["timeout_s"] == parity.GATE_TIMEOUT_SECONDS
+    assert manifest["compare_exit"] is None
+
+
+@pytest.mark.parametrize("codes", [{"md": 0, "json": 1}, {"md": 1, "json": 2}])
+def test_disagreeing_compare_formats_have_no_verdict(tmp_path, monkeypatch, codes):
+    no_http(monkeypatch)
+    plan = make_plan(tmp_path)
+    executor = FakeExecutor(compare_rcs=codes)
+    assert parity.execute_config(plan, make_options(tmp_path), executor) == parity.EXIT_INPUT_ERROR
+    manifest = read_manifest(plan)
+    assert "formats disagree" in manifest["abort_reason"]
+    assert manifest["compare_exit"] is manifest["compare_verdict"] is None
+
+
 def test_collect_failure_aborts_the_run(tmp_path, monkeypatch):
     no_http(monkeypatch)
     plan = make_plan(tmp_path)
