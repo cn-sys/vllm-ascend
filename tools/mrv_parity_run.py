@@ -508,7 +508,6 @@ class BackendRun:
     port: int = 0
     log_path: Path | None = None
     collect_path: Path | None = None
-    rendered: str | None = None
     readiness_s: float | None = None
     log_sha256: str | None = None
     exit_status: int | None = None
@@ -1078,10 +1077,8 @@ def effective_readiness_timeout(overrides: dict[str, str], options: Options) -> 
     return cli_value, "cli"
 
 
-def execute_backend(
-    plan: ConfigPlan, run: BackendRun, options: Options, executor: Executor, records: list[dict[str, Any]]
-) -> None:
-    """Launch, gate, collect and stop one backend; mutate ``run`` with what happened."""
+def prepare_backend(plan: ConfigPlan, run: BackendRun, options: Options) -> str:
+    """Resolve the same command, environment and collector for dry and live runs. Return the health URL."""
     run.port = port_for(options.port_base, plan.index, run.backend)
     if plan.single_command_override:
         run.ignored_commands = max(0, plan.command_counts.get(run.backend, plan.command_count) - 1)
@@ -1112,7 +1109,6 @@ def execute_backend(
             )
 
     rendered, missing = resolver.expand(plan.commands[run.backend], substitute_bare=False, shell_context=True)
-    run.rendered = rendered
     record(missing, "command")
     health_url, health_missing = resolver.expand(options.health_url, substitute_bare=False)
     record(health_missing, "health")
@@ -1145,7 +1141,6 @@ def execute_backend(
         if not rendered.startswith("vllm serve "):
             raise InputError("historical configs must start their command with 'vllm serve '")
         rendered = f"{shlex.quote(sys.executable)} -m vllm.entrypoints.cli.main " + rendered[len("vllm ") :]
-        run.rendered = rendered
     run.env_overrides = overrides
     run.resolved_from_environ = sorted(resolver.resolved_from_environ)
     run.readiness_timeout, run.readiness_source = effective_readiness_timeout(overrides, options)
@@ -1159,12 +1154,23 @@ def execute_backend(
     run.unresolved_variables = [item for item in problems if item["kind"] == "variable"]
     if problems and not options.dry_run:
         raise InputError(format_variable_problems(plan, run.backend, problems))
+    return health_url
+
+
+def execute_backend(
+    plan: ConfigPlan, run: BackendRun, options: Options, executor: Executor, records: list[dict[str, Any]]
+) -> None:
+    """Launch, gate, collect and stop one backend; mutate ``run`` with what happened."""
+    health_url = prepare_backend(plan, run, options)
     if options.dry_run:
         return
+    assert run.port is not None and run.serve_command is not None
+    assert run.log_path is not None and run.collect_path is not None
+    overrides = run.env_overrides
     if port_is_open(run.port):
         raise Aborted(f"port {run.port} is already in use before the {run.backend} server starts")
     env = {**os.environ, **overrides, **options.variables}
-    if "$GLM51_CHECKPOINT" in rendered and "GLM51_CHECKPOINT" in env:
+    if "$GLM51_CHECKPOINT" in run.serve_command and "GLM51_CHECKPOINT" in env:
         # Bare references are expanded later by the server shell.
         env["GLM51_CHECKPOINT"] = checkpoint_path(env["GLM51_CHECKPOINT"])
 
@@ -1183,7 +1189,7 @@ def execute_backend(
     log_path = run.log_path
     try:
         try:
-            launch = executor.launch(rendered, options.runtime_root, env, log_path, run.port)
+            launch = executor.launch(run.serve_command, options.runtime_root, env, log_path, run.port)
         except OSError as exc:
             # A missing sh, a refused exec or an unreadable log must abort with a
             # manifest, never with a traceback.
@@ -1466,7 +1472,7 @@ def print_dry_run(
             {
                 "backend": run.backend,
                 "port": run.port,
-                "serve_command": run.rendered,
+                "serve_command": run.serve_command,
                 "env_overrides": run.env_overrides,
                 "gate_argv": [
                     sys.executable,

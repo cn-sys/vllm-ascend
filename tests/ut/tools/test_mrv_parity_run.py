@@ -514,12 +514,15 @@ def test_stub_runner_lines_cover_the_three_modes():
     assert len(parity.runner_log_lines("mrv1", "both")) == 2
 
 
-@pytest.mark.parametrize("return_ids", [False, True])
-def test_stub_server_answers_health_and_completions(return_ids):
+@pytest.mark.parametrize("return_ids, token_count", [(False, None), (True, None), (False, 4)])
+def test_stub_server_answers_health_and_completions(return_ids, token_count):
     port = free_port_pair()
     tool = Path(parity.__file__).resolve()
+    argv = [sys.executable, str(tool), "_stub-server", "--port", str(port)]
+    if token_count is not None:
+        argv.extend(["--tokens", str(token_count)])
     process = subprocess.Popen(
-        [sys.executable, str(tool), "_stub-server", "--port", str(port), "--backend", "mrv1"],
+        argv,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -533,6 +536,8 @@ def test_stub_server_answers_health_and_completions(return_ids):
                 break
             except OSError:
                 time.sleep(0.1)
+        else:
+            pytest.fail("stub server did not become ready")
         request = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/completions",
             data=json.dumps(
@@ -544,35 +549,48 @@ def test_stub_server_answers_health_and_completions(return_ids):
         with urllib.request.urlopen(request, timeout=5) as response:
             payload = json.loads(response.read())
         choice = payload["choices"][0]
-        ids = list(range(len(parity.STUB_PROMPT_TOKENS)))
-        expected = [f"token_id:{token}" for token in ids] if return_ids else list(parity.STUB_PROMPT_TOKENS)
+        words = list(parity.STUB_PROMPT_TOKENS[:token_count])
+        ids = list(range(len(words)))
+        expected = [f"token_id:{token}" for token in ids] if return_ids else words
         assert choice["logprobs"]["tokens"] == expected
         assert choice["token_ids"] == (ids if return_ids else None)
-        assert choice["text"] == " ".join(parity.STUB_PROMPT_TOKENS)
+        assert choice["text"] == " ".join(words)
     finally:
         process.terminate()
-        process.wait(timeout=20)
+        try:
+            status = process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+            raise
+        if os.name == "posix":
+            assert status == -parity.signal.SIGTERM
+
+
+def run_stub_rehearsal(tmp_path: Path, *args: str, expected: int = parity.EXIT_INPUT_ERROR) -> tuple[Path, dict]:
+    """Exercise the CLI and verify teardown before reading this run's evidence."""
+    port = free_port_pair()
+    data = tmp_path / "data"
+    argv = [
+        "rehearse",
+        "--stub",
+        "--data-dir",
+        str(data),
+        "--requests",
+        str(write_prompts(tmp_path)),
+        "--port-base",
+        str(port),
+        *args,
+    ]
+    assert parity.main(argv) == expected
+    assert not parity.LIVE_PROCESSES
+    assert not parity.port_is_open(port)
+    assert not parity.port_is_open(port + 1)
+    return data, json.loads((data / "manifest.json").read_text(encoding="utf-8"))
 
 
 def test_rehearse_publishes_the_full_archive(tmp_path):
-    data = tmp_path / "data"
-    port = free_port_pair()
-    prompts = write_prompts(tmp_path)
-    assert (
-        parity.main(
-            [
-                "rehearse",
-                "--stub",
-                "--data-dir",
-                str(data),
-                "--requests",
-                str(prompts),
-                "--port-base",
-                str(port),
-            ]
-        )
-        == 0
-    )
+    data, manifest = run_stub_rehearsal(tmp_path, expected=parity.EXIT_OK)
     for relative in (
         "manifest.json",
         "mrv1/server.log",
@@ -583,7 +601,6 @@ def test_rehearse_publishes_the_full_archive(tmp_path):
         "compare.json",
     ):
         assert (data / relative).is_file(), relative
-    manifest = json.loads((data / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["compare_exit"] == 0
     assert manifest["abort_reason"] is None
     assert set(manifest["compare_reports"]) == {"md", "json"}
@@ -610,85 +627,18 @@ def test_rehearse_publishes_the_full_archive(tmp_path):
         assert previous["compare_reports"][suffix]["size"] == report.stat().st_size
 
 
-def test_rehearse_aborts_on_an_unset_log(tmp_path):
-    data = tmp_path / "data"
-    port = free_port_pair()
-    assert (
-        parity.main(
-            [
-                "rehearse",
-                "--stub",
-                "--log-mode",
-                "unset",
-                "--data-dir",
-                str(data),
-                "--requests",
-                str(write_prompts(tmp_path)),
-                "--port-base",
-                str(port),
-            ]
-        )
-        == 2
-    )
-    manifest = json.loads((data / "manifest.json").read_text(encoding="utf-8"))
-    assert "NOT applied" in manifest["abort_reason"]
-    assert not (data / "mrv1" / "collect.jsonl").exists()
-    assert not (data / "mrv2" / "collect.jsonl").exists()
-
-
-def test_rehearse_aborts_on_a_fallback_log(tmp_path):
-    data = tmp_path / "data"
-    port = free_port_pair()
-    assert (
-        parity.main(
-            [
-                "rehearse",
-                "--stub",
-                "--log-mode",
-                "fallback",
-                "--data-dir",
-                str(data),
-                "--requests",
-                str(write_prompts(tmp_path)),
-                "--port-base",
-                str(port),
-            ]
-        )
-        == 2
-    )
-    manifest = json.loads((data / "manifest.json").read_text(encoding="utf-8"))
-    assert "fallback" in manifest["abort_reason"]
-    assert not (data / "mrv1" / "collect.jsonl").exists()
-    assert not parity.LIVE_PROCESSES
+@pytest.mark.parametrize(("mode", "reason"), [("unset", "NOT applied"), ("fallback", "fallback")])
+def test_rehearse_aborts_before_collect_if_the_runner_is_not_confirmed(tmp_path, mode, reason):
+    data, manifest = run_stub_rehearsal(tmp_path, "--log-mode", mode)
+    assert reason in manifest["abort_reason"]
+    for backend in parity.BACKENDS:
+        assert not (data / backend / "collect.jsonl").exists()
 
 
 def test_readiness_timeout_aborts_and_kills_the_server(tmp_path):
-    data = tmp_path / "data"
-    port = free_port_pair()
-    assert (
-        parity.main(
-            [
-                "rehearse",
-                "--stub",
-                "--serve-cmd",
-                "sleep 60",
-                "--readiness-timeout",
-                "1.0",
-                "--data-dir",
-                str(data),
-                "--requests",
-                str(write_prompts(tmp_path)),
-                "--port-base",
-                str(port),
-            ]
-        )
-        == 2
-    )
-    manifest = json.loads((data / "manifest.json").read_text(encoding="utf-8"))
+    data, manifest = run_stub_rehearsal(tmp_path, "--serve-cmd", "sleep 60", "--readiness-timeout", "1.0")
     assert "not ready" in manifest["abort_reason"]
     assert not (data / "mrv1" / "collect.jsonl").exists()
-    assert not parity.LIVE_PROCESSES
-    assert not parity.port_is_open(port)
 
 
 @pytest.mark.parametrize("slug", ["glm-fixture", "glm-fixture.yaml"])
@@ -1286,70 +1236,8 @@ def test_terminate_process_groups_uses_taskkill_on_windows(tmp_path, monkeypatch
     assert ["taskkill", "/F", "/T", "/PID", "23732"] in commands
 
 
-def test_stub_server_text_words_match_token_count(tmp_path):
-    port = free_port_pair()
-    tool = Path(parity.__file__).resolve()
-    process = subprocess.Popen(
-        [sys.executable, str(tool), "_stub-server", "--port", str(port), "--tokens", "4"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    try:
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as response:
-                    assert response.status == 200
-                break
-            except OSError:
-                time.sleep(0.1)
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/completions",
-            data=b'{"prompt":"hi"}',
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(request, timeout=5) as response:
-            payload = json.loads(response.read())
-        tokens = payload["choices"][0]["logprobs"]["tokens"]
-        text = payload["choices"][0]["text"]
-        assert len(tokens) == 4
-        assert text.split() == tokens
-    finally:
-        process.terminate()
-        try:
-            status = process.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-            raise
-        if os.name == "posix":
-            assert status == -parity.signal.SIGTERM
-
-
 def test_rehearse_four_tokens_is_inconclusive_and_keeps_its_reports(tmp_path):
-    data = tmp_path / "data4"
-    port = free_port_pair()
-    prompts = write_prompts(tmp_path)
-    assert (
-        parity.main(
-            [
-                "rehearse",
-                "--stub",
-                "--stub-tokens",
-                "4",
-                "--data-dir",
-                str(data),
-                "--requests",
-                str(prompts),
-                "--port-base",
-                str(port),
-            ]
-        )
-        == 2
-    )
-    manifest = json.loads((data / "manifest.json").read_text(encoding="utf-8"))
+    data, manifest = run_stub_rehearsal(tmp_path, "--stub-tokens", "4")
     assert manifest["compare_verdict"] == "inconclusive"
     assert manifest["abort_reason"] is None
     assert manifest["compare_exit"] == 2
@@ -1859,26 +1747,7 @@ def test_real_run_requires_model_and_runtime_identity(tmp_path, missing):
 
 
 def test_collect_timeout_writes_manifest_and_stops_server(tmp_path):
-    data = tmp_path / "data"
-    port = free_port_pair()
-    assert (
-        parity.main(
-            [
-                "rehearse",
-                "--stub",
-                "--data-dir",
-                str(data),
-                "--requests",
-                str(write_prompts(tmp_path)),
-                "--port-base",
-                str(port),
-                "--collect-timeout",
-                "0.0001",
-            ]
-        )
-        == parity.EXIT_INPUT_ERROR
-    )
-    manifest = json.loads((data / "manifest.json").read_text())
+    _, manifest = run_stub_rehearsal(tmp_path, "--collect-timeout", "0.0001")
     assert "mrv1 collect timed out" in manifest["abort_reason"]
     assert manifest["compare_verdict"] is None
     assert set(manifest["backends"]) == {"mrv1"}
@@ -1887,7 +1756,6 @@ def test_collect_timeout_writes_manifest_and_stops_server(tmp_path):
     timed_out = manifest["commands"][-1]
     assert timed_out["stage"] == "collect" and timed_out["backend"] == "mrv1"
     assert timed_out["returncode"] is None and timed_out["timeout_s"] == 0.0001
-    assert not parity.port_is_open(port)
 
 
 def test_glm_mixed_dry_run_forwards_the_workload_to_both_backend_collectors(tmp_path, capsys):

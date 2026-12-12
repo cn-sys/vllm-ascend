@@ -524,26 +524,10 @@ class TokenDiff:
     failures: list[str] = field(default_factory=list)
 
 
-def compare_record(
-    record_a: dict[str, Any],
-    record_b: dict[str, Any],
-    max_logprob_delta: float,
-    greedy_require_exact: bool,
-    thresholds: Thresholds | None = None,
-) -> TokenDiff:
-    """Diff one MRV1 record against the MRV2 record that carries the same id."""
-    thresholds = Thresholds() if thresholds is None else thresholds
+def _check_record_pair(record_a: dict[str, Any], record_b: dict[str, Any], failures: list[str]) -> bool:
+    """Record incompatible inputs or completion metadata and return the pair's parsing status."""
     record_id = record_a["id"]
-    failures: list[str] = []
-    ids_a = comparison_tokens(record_a, "--a", failures)
-    ids_b = comparison_tokens(record_b, "--b", failures)
-    tokens_a, tokens_b = ids_a or [], ids_b or []
-    exact_tokens = bool(ids_a) and ids_a == ids_b
-    greedy = is_greedy(record_a) and is_greedy(record_b)
     parsed_ok = bool(record_a["parsed_ok"]) and bool(record_b["parsed_ok"])
-    position_total = max(len(record_a["tokens"]), len(record_b["tokens"]))
-    position_matches = sum(1 for token_a, token_b in zip(tokens_a, tokens_b, strict=False) if token_a == token_b)
-
     if record_a["prompt_sha1"] != record_b["prompt_sha1"]:
         failures.append(f"{record_id}: prompt_sha1 differs, the two runs did not receive the same prompt")
     if "prompt_token_ids" in record_a or "prompt_token_ids" in record_b:
@@ -585,6 +569,61 @@ def compare_record(
         failures.append(f"{record_id}: finish_reason differs (--a={reason_a!r}, --b={reason_b!r})")
     elif parsed_ok and reason_a not in COMPLETION_FINISH_REASONS:
         failures.append(f"{record_id}: unsuccessful or missing finish_reason {reason_a!r}")
+    return parsed_ok
+
+
+def _record_verdict(diff: TokenDiff, thresholds: Thresholds) -> tuple[str, str]:
+    """Apply mismatch checks before the minimum evidence requirements."""
+    if diff.failures:
+        return VERDICT_FAIL, diff.failures[0]
+    if not diff.position_total:
+        return VERDICT_INCONCLUSIVE, "both runs produced no tokens; there is nothing to compare"
+    if not diff.greedy and diff.exact_rate is not None and diff.exact_rate < thresholds.min_exact_match_rate:
+        return VERDICT_FAIL, (
+            f"non-greedy exact token match rate {diff.exact_rate:.2%} is below "
+            f"--min-exact-match-rate {thresholds.min_exact_match_rate:.0%}"
+        )
+    comparable = diff.comparable_positions
+    single_sided_ratio = diff.single_sided_missing_ratio
+    if single_sided_ratio is not None and single_sided_ratio > thresholds.max_single_sided_missing_ratio:
+        return VERDICT_FAIL, (
+            f"single-sided missing logprobs {diff.missing_one_side_logprobs}/{comparable} "
+            f"({single_sided_ratio:.2%}) exceed "
+            f"--max-single-sided-missing-ratio {thresholds.max_single_sided_missing_ratio:.2%}"
+        )
+    if comparable < thresholds.min_comparable_positions:
+        return VERDICT_INCONCLUSIVE, (
+            f"evidence insufficient: only {comparable} comparable position(s), "
+            f"--min-comparable-positions is {thresholds.min_comparable_positions}"
+        )
+    if diff.logprob_coverage is not None and diff.logprob_coverage < thresholds.min_logprob_coverage:
+        return VERDICT_INCONCLUSIVE, (
+            f"evidence insufficient: logprob coverage {diff.logprob_positions}/{comparable} "
+            f"({diff.logprob_coverage:.2%}) < --min-logprob-coverage {thresholds.min_logprob_coverage:.0%} "
+            f"(both missing {diff.missing_both_logprobs}, one side missing {diff.missing_one_side_logprobs})"
+        )
+    return VERDICT_PASS, ""
+
+
+def compare_record(
+    record_a: dict[str, Any],
+    record_b: dict[str, Any],
+    max_logprob_delta: float,
+    greedy_require_exact: bool,
+    thresholds: Thresholds | None = None,
+) -> TokenDiff:
+    """Diff one MRV1 record against the MRV2 record that carries the same id."""
+    thresholds = Thresholds() if thresholds is None else thresholds
+    record_id = record_a["id"]
+    failures: list[str] = []
+    ids_a = comparison_tokens(record_a, "--a", failures)
+    ids_b = comparison_tokens(record_b, "--b", failures)
+    tokens_a, tokens_b = ids_a or [], ids_b or []
+    exact_tokens = bool(ids_a) and ids_a == ids_b
+    greedy = is_greedy(record_a) and is_greedy(record_b)
+    parsed_ok = _check_record_pair(record_a, record_b, failures)
+    position_total = max(len(record_a["tokens"]), len(record_b["tokens"]))
+    position_matches = sum(1 for token_a, token_b in zip(tokens_a, tokens_b, strict=False) if token_a == token_b)
 
     divergence_at: int | None = None
     fragment_a = ""
@@ -612,41 +651,7 @@ def compare_record(
     comparable_ratio = _rate(comparable, position_total)
     single_sided_ratio = logprob_stats.missing_one_side / comparable if comparable else 0.0
     coverage = logprob_stats.positions / comparable if comparable else (0.0 if position_total else None)
-    verdict = VERDICT_PASS
-    verdict_reason = ""
-    if failures:
-        verdict = VERDICT_FAIL
-        verdict_reason = failures[0]
-    elif position_total == 0 or (not tokens_a and not tokens_b):
-        verdict = VERDICT_INCONCLUSIVE
-        verdict_reason = "both runs produced no tokens; there is nothing to compare"
-    elif not greedy and exact_rate is not None and exact_rate < thresholds.min_exact_match_rate:
-        verdict = VERDICT_FAIL
-        verdict_reason = (
-            f"non-greedy exact token match rate {exact_rate:.2%} is below "
-            f"--min-exact-match-rate {thresholds.min_exact_match_rate:.0%}"
-        )
-    elif comparable and single_sided_ratio > thresholds.max_single_sided_missing_ratio:
-        verdict = VERDICT_FAIL
-        verdict_reason = (
-            f"single-sided missing logprobs {logprob_stats.missing_one_side}/{comparable} "
-            f"({single_sided_ratio:.2%}) exceed "
-            f"--max-single-sided-missing-ratio {thresholds.max_single_sided_missing_ratio:.2%}"
-        )
-    elif comparable < thresholds.min_comparable_positions:
-        verdict = VERDICT_INCONCLUSIVE
-        verdict_reason = (
-            f"evidence insufficient: only {comparable} comparable position(s), "
-            f"--min-comparable-positions is {thresholds.min_comparable_positions}"
-        )
-    elif coverage is not None and coverage < thresholds.min_logprob_coverage:
-        verdict = VERDICT_INCONCLUSIVE
-        verdict_reason = (
-            f"evidence insufficient: logprob coverage {logprob_stats.positions}/{comparable} "
-            f"({coverage:.2%}) < --min-logprob-coverage {thresholds.min_logprob_coverage:.0%} "
-            f"(both missing {logprob_stats.missing_both}, one side missing {logprob_stats.missing_one_side})"
-        )
-    return TokenDiff(
+    diff = TokenDiff(
         record_id=record_id,
         greedy=greedy,
         tokens_a=len(record_a["tokens"]),
@@ -665,14 +670,14 @@ def compare_record(
         comparable_positions=comparable,
         missing_both_logprobs=logprob_stats.missing_both,
         missing_one_side_logprobs=logprob_stats.missing_one_side,
-        verdict=verdict,
-        verdict_reason=verdict_reason,
         divergence_at=divergence_at,
         fragment_a=fragment_a,
         fragment_b=fragment_b,
         incomparable=logprob_stats.incomparable,
         failures=failures,
     )
+    diff.verdict, diff.verdict_reason = _record_verdict(diff, thresholds)
+    return diff
 
 
 @dataclass
