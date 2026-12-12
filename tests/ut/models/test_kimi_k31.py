@@ -14,6 +14,7 @@ from vllm.model_executor.models.utils import init_vllm_registered_model
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from vllm_ascend.ascend_config import PrecisionConfig
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, PreprocessType
 from vllm_ascend.models import register_model
@@ -120,6 +121,7 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
     )
     assert outer.model_config.hf_config.supports_dspark_device_length_flash_attn is True
     ascend_config = SimpleNamespace(
+        precision_config=PrecisionConfig(),
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_turboquant=False,
         sparse_kv_offload_config=SimpleNamespace(enabled=False),

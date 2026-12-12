@@ -22,6 +22,9 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
+from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
+from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
+from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
@@ -123,6 +126,7 @@ def test_prefill_skip_requires_runtime_guard_fully_off(fully_off):
         ([64, 96], [0.0, 0.0], (1, 0), False, False, True, False),
         ([64, 96], [0.0, 0.0], None, True, False, True, False),
         ([64, 96], [0.0, 0.0], None, False, True, True, False),
+        ([64, 96], [0.0, 0.0], None, False, "custom", True, False),
         ([128, 128], [0.0, 0.0], None, False, False, False, False),
     ],
 )
@@ -138,7 +142,11 @@ def test_incomplete_greedy_prefill_returns_no_sampled_tokens(
     runner.sampler.compute_nans = False
     runner.sampler.return_sampling_mask = False
     runner.sampler.trace_replay_state = None
-    runner.sampler.needs_logits_processing = np.array([False, has_processor])
+    runner.sampler.logits_processors = [cls.__new__(cls) for cls in (LogitBiasState, PenaltiesState, BadWordsState)]
+    if has_processor == "custom":
+        # This rank reports no active processor, but another rank may need logits.
+        runner.sampler.logits_processors.append(Mock())
+    runner.sampler.needs_logits_processing = np.array([False, has_processor is True])
     runner.sampler.get_logprobs_dims = Mock(return_value=logprobs)
     runner.sampler.sampling_states = SimpleNamespace(temperature=SimpleNamespace(np=np.array(temperatures)))
     batch = SimpleNamespace(

@@ -61,7 +61,6 @@ from vllm.v1.worker.gpu.model_runner import (
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
-from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
@@ -158,6 +157,7 @@ from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
+from vllm_ascend.worker.v2.sampler_upload import enable_sampler_upload_reuse, is_builtin_sampler
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendFusedRequestState, AscendRequestState
 from vllm_ascend.worker.v2.utils import (
@@ -474,8 +474,6 @@ class NPUModelRunner(GPUModelRunner):
                     classifier.__class__ = type("ClassifierWithReshape", (ClassifierWithReshape, type(classifier)), {})
 
         if isinstance(getattr(self, "req_states", None), AscendFusedRequestState):
-            from vllm_ascend.worker.v2.sampler_upload import enable_sampler_upload_reuse
-
             if enable_sampler_upload_reuse(self.sampler):
                 logger.info_once("Reusing unchanged sampler uploads for GLM request state.")
 
@@ -1529,10 +1527,8 @@ class NPUModelRunner(GPUModelRunner):
         sampler = self.sampler
         rows = input_batch.idx_mapping_np
         if (
-            type(sampler) is not Sampler
+            not is_builtin_sampler(sampler)
             or sampler.compute_nans
-            or sampler.return_sampling_mask
-            or sampler.trace_replay_state is not None
             or np.any(sampler.needs_logits_processing[rows])
             or sampler.get_logprobs_dims(rows) is not None
         ):

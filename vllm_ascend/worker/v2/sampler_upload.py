@@ -51,15 +51,20 @@ class _ReadOnlySamplerUpload:
         return self.gpu
 
 
+def is_builtin_sampler(sampler: Sampler | None) -> bool:
+    """Custom processors can make different decisions on individual TP ranks."""
+    return (
+        type(sampler) is Sampler
+        and sampler.trace_replay_state is None
+        and not sampler.return_sampling_mask
+        and tuple(type(processor) for processor in sampler.logits_processors)
+        == (LogitBiasState, PenaltiesState, BadWordsState)
+    )
+
+
 def enable_sampler_upload_reuse(sampler: Sampler | None) -> bool:
     """Wrap the built-in read-only scalar buffers for the standard GLM MRV2 path."""
-    if (
-        type(sampler) is not Sampler
-        or sampler.trace_replay_state is not None
-        or sampler.return_sampling_mask
-        or tuple(type(processor) for processor in sampler.logits_processors)
-        != (LogitBiasState, PenaltiesState, BadWordsState)
-    ):
+    if sampler is None or not is_builtin_sampler(sampler):
         return False
 
     owners = (sampler.sampling_states, *sampler.logits_processors, sampler.logprob_token_ids_state)
