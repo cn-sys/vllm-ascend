@@ -1411,7 +1411,7 @@ Expected Result:
 
 ### 7.2 GLM-5.1 W4A8 validation on one Atlas A2 node
 
-Current main supports Model Runner V2 only. The [single-node configuration](https://github.com/vllm-project/vllm-ascend/blob/main/tests/SIT/cases/models/configs/GLM/GLM5_1-W4A8-A2-exclusive-piecewise.yaml) targets eight 64 GiB Ascend 910B3 NPUs with TP8, DP1 and expert parallelism. It compiles PIECEWISE graphs for capture sizes 1, 2, 4, 32, 33 and 64, allows four sequences with an 8192-token context limit, and uses a 64-token batch budget. Prefix caching and speculative decoding are disabled.
+Current main supports Model Runner V2 only. The single-node configuration in `tests/SIT/cases/models/configs/GLM/GLM5_1-W4A8-A2-exclusive-piecewise.yaml` targets eight 64 GiB Ascend 910B3 NPUs with TP8, DP1 and expert parallelism. It compiles PIECEWISE graphs for capture sizes 1, 2, 4, 32, 33 and 64, allows four sequences with an 8192-token context limit, and uses a 64-token batch budget. Prefix caching and speculative decoding are disabled.
 
 The optional exclusive scheduler isolates ordinary text prefills longer than the model's sparse index limit (2048 tokens for this checkpoint). After preemption, the replay length includes previously generated tokens. Long requests take turns with ordinary requests, while ready requests can decode together. This can increase time to first token when several long prompts arrive together. The scheduler requires the configuration's batch budget, sequence limit and topology; it rejects unsupported prefix caching, speculative decoding, connector and other scheduling combinations.
 
