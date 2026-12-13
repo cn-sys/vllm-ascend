@@ -358,17 +358,32 @@ def valid_token_ids(value: Any) -> bool:
     return isinstance(value, list) and all(type(token) is int and token >= 0 for token in value)
 
 
+def is_glm_mixed_record(record: dict[str, Any]) -> bool:
+    """Identify the fixed workload independently of the user's sampling options."""
+    if "workload" in record:
+        return record["workload"] == "glm_mixed"
+    # Pre-marker GLM archives contain the synchronized client timings and
+    # frozen input IDs. Ordinary text responses can also include prompt IDs.
+    if "client_start_ns" not in record or "client_finish_ns" not in record:
+        return False
+    short = list(GLM_SHORT_IDS)
+    return record.get("prompt_token_ids") in (short, short * (GLM_LONG_INPUT_TOKENS // len(short)))
+
+
 def completion_length_error(record: dict[str, Any]) -> str | None:
     """Check both newly collected responses and replayed archives against their token budget."""
     params = record.get("sampling_params", {})
     budget = params.get("max_tokens")
     count = len(record["tokens"])
-    # A server can cap a regular request at the remaining context length.
-    # Only the mixed workload requires its full fixed output budget.
+    # A regular request can hit a server or context cap even with ignore_eos.
     if budget is not None and (type(budget) is not int or budget <= 0 or count > budget):
         return "completion exceeds or has an invalid max_tokens budget"
-    if params.get("ignore_eos") and (count != budget or record["finish_reason"] != "length"):
-        return "fixed-length completion did not finish at its token budget"
+    if is_glm_mixed_record(record) and (
+        params.get("ignore_eos") is not True or count != GLM_MIXED_OUTPUT_TOKENS or count != budget
+    ):
+        return "fixed-length GLM mixed completion did not meet its token budget"
+    if params.get("ignore_eos") and (budget is None or record["finish_reason"] != "length"):
+        return "ignore_eos completion must have a token budget and finish by length"
     if "usage" in record:
         usage = record["usage"]
         if (
@@ -559,6 +574,8 @@ def _check_record_pair(record_a: dict[str, Any], record_b: dict[str, Any], failu
     if not parsed_ok:
         failures.append(f"{record_id}: at least one run failed to parse the completion (parsed_ok is false)")
 
+    if is_glm_mixed_record(record_a) != is_glm_mixed_record(record_b):
+        failures.append(f"{record_id}: different workloads, only one record is from GLM mixed")
     if record_a.get("sampling_params") != record_b.get("sampling_params"):
         failures.append(
             f"{record_id}: sampling_params differ (--a={record_a.get('sampling_params')!r}, "
@@ -1190,6 +1207,8 @@ def collect_one(
     base_url: str,
     timeout: float,
     start_barrier: Barrier | None = None,
+    *,
+    glm_mixed: bool = False,
 ) -> dict[str, Any]:
     """Send one request and return the comparable record, failures included."""
     record: dict[str, Any] = {
@@ -1204,6 +1223,8 @@ def collect_one(
         "finish_reason": None,
         "parsed_ok": False,
     }
+    if glm_mixed:
+        record["workload"] = "glm_mixed"
     if valid_token_ids(payload["prompt"]):
         record["prompt_token_ids"] = payload["prompt"]
     try:
@@ -1298,7 +1319,9 @@ def collect_cohort(cohort: list[dict[str, Any]], args: argparse.Namespace) -> li
 
     def submit(request: dict[str, Any]) -> dict[str, Any]:
         payload = build_completion_payload(request, args.model, glm_mixed=True)
-        return collect_one(request, payload, args.backend, args.base_url, args.timeout, start_barrier=barrier)
+        return collect_one(
+            request, payload, args.backend, args.base_url, args.timeout, start_barrier=barrier, glm_mixed=True
+        )
 
     with ThreadPoolExecutor(max_workers=len(cohort)) as pool:
         return list(pool.map(submit, cohort))

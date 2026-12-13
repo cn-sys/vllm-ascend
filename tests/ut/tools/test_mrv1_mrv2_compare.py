@@ -1245,22 +1245,31 @@ def test_generated_unicode_separators_round_trip_in_jsonl(tmp_path):
     assert compare_tool.load_jsonl(archive) == rows
 
 
-def test_custom_requests_preserve_fixed_output_requirement(tmp_path, monkeypatch):
+def test_custom_ignore_eos_accepts_a_server_cap_and_replays_it(tmp_path, monkeypatch):
     prompts = tmp_path / "requests.jsonl"
-    request = {"id": "fixed", "prompt": "hello", "max_tokens": 24, "ignore_eos": True}
+    request = {"id": "ordinary", "prompt": "hello", "max_tokens": 24, "ignore_eos": True}
     compare_tool.write_jsonl(prompts, [request])
     (case,) = compare_tool.load_requests(prompts)
     payload = compare_tool.build_completion_payload(case, "model")
     assert payload["ignore_eos"] is True
     choice = {
-        "finish_reason": "stop",
-        "token_ids": [17],
-        "logprobs": {"tokens": ["token_id:17"], "token_logprobs": [-0.5]},
+        "index": 0,
+        "finish_reason": "length",
+        "prompt_token_ids": [5, 6],
+        "token_ids": [17] * 16,
+        "logprobs": {"tokens": ["token_id:17"] * 16, "token_logprobs": [-0.5] * 16},
     }
-    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: {"choices": [choice]})
-    result = compare_tool.collect_one(case, payload, "mrv1", "unused", 1)
-    assert result["sampling_params"]["ignore_eos"] is True
-    assert not result["parsed_ok"]
+    response = {"choices": [choice], "usage": {"prompt_tokens": 2, "completion_tokens": 16, "total_tokens": 18}}
+    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: response)
+    a, b = [compare_tool.collect_one(case, payload, backend, "unused", 1) for backend in ("mrv1", "mrv2")]
+    assert a["sampling_params"]["ignore_eos"] is True
+    assert a["parsed_ok"] and b["parsed_ok"]
+    assert compare_tool.compare_record(a, b, 0.01, True).verdict == "PASS"
+    # Unrelated client timings in an ordinary archive do not imply GLM mixed.
+    a.update(client_start_ns=1, client_finish_ns=2)
+    assert compare_tool.compare_record(a, b, 0.01, True).verdict == "PASS"
+    choice["finish_reason"] = "stop"
+    assert not compare_tool.collect_one(case, payload, "mrv1", "unused", 1)["parsed_ok"]
 
     compare_tool.write_jsonl(prompts, [{**request, "ignore_eos": "false"}])
     with pytest.raises(compare_tool.InputError, match="ignore_eos"):
@@ -1385,6 +1394,7 @@ def test_glm_mixed_cohorts_overlap_with_the_frozen_sampling_inputs(tmp_path, mon
         assert all(
             r["parsed_ok"] and r["token_ids"] == list(range(16)) and r["finish_reason"] == "length" for r in cohort
         )
+        assert all(r["workload"] == "glm_mixed" for r in cohort)
         assert cohort[2]["prompt_token_ids"] == cohort[0]["prompt_token_ids"] * 32
         common = {"temperature": 0.7, "max_tokens": 16, "seed": 1024, "top_p": 0.95, "ignore_eos": True}
         assert [r["sampling_params"] for r in cohort] == [
@@ -1415,9 +1425,33 @@ def test_glm_mixed_rejects_malformed_successful_responses(monkeypatch, defect):
     else:
         choice["finish_reason"] = "stop"
     monkeypatch.setattr(compare_tool, "post_completion", lambda *_: response)
-    record = compare_tool.collect_one(req, payload, "mrv2", "unused", 10)
+    record = compare_tool.collect_one(req, payload, "mrv2", "unused", 10, glm_mixed=True)
     assert not record["parsed_ok"] and record["error"]
     assert record["prompt_token_ids"] == payload["prompt"] and record["sampling_params"]["ignore_eos"]
+
+
+def test_capped_glm_mixed_fails_collection_and_archive_replay(monkeypatch):
+    request = compare_tool.glm_mixed_cohorts()[0][0]
+    payload = compare_tool.build_completion_payload(request, "glm-5.1", glm_mixed=True)
+    choice = {
+        "index": 0,
+        "finish_reason": "length",
+        "token_ids": [17] * 15,
+        "logprobs": {"tokens": ["token_id:17"] * 15, "token_logprobs": [-0.1] * 15},
+    }
+    response = {"choices": [choice], "usage": {"prompt_tokens": 16, "completion_tokens": 15}}
+    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: response)
+    record = compare_tool.collect_one(request, payload, "mrv1", "unused", 1, glm_mixed=True)
+    assert not record["parsed_ok"] and "token budget" in record["error"]
+    record["parsed_ok"] = True
+    legacy = {**record, "backend": "mrv2", "client_start_ns": 1, "client_finish_ns": 2}
+    del legacy["workload"]
+    diff = compare_tool.compare_record(record, legacy, 0.01, True)
+    assert sum("token budget" in issue for issue in diff.failures) == 2
+    del record["workload"]
+    assert any(
+        "different workloads" in issue for issue in compare_tool.compare_record(record, legacy, 0.01, True).failures
+    )
 
 
 def test_broken_mixed_start_barrier_persists_request_failure_without_sending(monkeypatch):
