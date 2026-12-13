@@ -1492,14 +1492,14 @@ assert json.loads(call["function"]["arguments"]) == {"a": 14, "b": 17}
 
 #### Replaying the historical two-runner comparison
 
-The historical MRV1/MRV2 experiment belongs to vLLM Ascend commit `f793e74cf982a5cab3b5a83e9123b4c4e08f9487`, with vLLM 0.33.0 at `4ba787ec9959e566d3b587a796dff07673324da5`, PyTorch 2.10.0+cpu, torch-npu 2.10.0.post7 and CANN 9.2.1. Its seeded sampler and environment switches belong to that checkout. Current main does not reproduce the historical numerical results, and setting its old runner switch does not restore MRV1.
+The historical MRV1/MRV2 experiment belongs to vLLM Ascend commit `3307459937f18712d0671f5caa7a3e12e6ad32c7`, with vLLM 0.33.0 at `4ba787ec9959e566d3b587a796dff07673324da5`, PyTorch 2.10.0+cpu, torch-npu 2.10.0.post7 and CANN 9.2.1. Its seeded sampler and environment switches belong to that checkout. Current main does not reproduce the historical numerical results, and setting its old runner switch does not restore MRV1.
 
 Keep the historical checkout separate and activate its Python environment, CANN and ATB. Pass `--repo-root` to the current tools to select the historical configuration and plugin. Real dual runs require the exact historical plugin and vLLM commits, clean plugin runtime sources, PyTorch 2.10.0+cpu and torch-npu 2.10.0.post7. Build the matching native extension and custom operators in that checkout. The launcher rejects a `vllm_ascend_C` extension resolved outside the selected package and records its path and SHA-256 in the manifest. Both servers use the selected checkout and the active Python interpreter.
 
 ```bash
 current_checkout=$PWD
 legacy_checkout=/path/to/vllm-ascend-25718-history
-legacy_ref=f793e74cf982a5cab3b5a83e9123b4c4e08f9487
+legacy_ref=3307459937f18712d0671f5caa7a3e12e6ad32c7
 # A shallow checkout may lack this historical commit.
 if ! git cat-file -e "$legacy_ref^{commit}" 2>/dev/null; then
     git fetch --no-tags --depth=1 https://github.com/vllm-project/vllm-ascend.git "$legacy_ref"

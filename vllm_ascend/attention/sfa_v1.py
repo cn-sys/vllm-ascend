@@ -670,6 +670,8 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
     understand this class
     """
 
+    causal_prefix_width: int = 0
+
     def __init__(
         self,
         kv_cache_spec,
@@ -692,7 +694,6 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
 
         context = vllm_config.compilation_config.static_forward_context
         layer = context[layer_names[0]]
-        self.causal_prefix_width = 0
         if vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
             # One metadata instance is shared by the layers in this group.
             impls = (getattr(context[name], "impl", None) for name in layer_names)
