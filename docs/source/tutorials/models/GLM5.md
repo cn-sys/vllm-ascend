@@ -1417,6 +1417,8 @@ The optional exclusive scheduler isolates ordinary text prefills longer than the
 
 The configuration opts into `precision_config.unfused_add_rms_norm` and `precision_config.canonical_sfa_indices` through `--additional-config`, and sets `ascend_compilation_config.fuse_norm_quant` to false. These precision options do not replace the current sampler or establish token parity with a previous vLLM version. See [Additional Configuration](../../user_guide/configuration/additional_config.md) for their defaults and scope.
 
+In this BF16 PIECEWISE configuration, Model Runner V2 builds the ordered causal indices once per step when every request fits within the indexer's top-k width. For GLM-5.1 the limit is 2048 tokens, including cached context. Each layer still writes its indexer keys. If any request exceeds the limit, the entire batch uses normal top-k selection. The historical Model Runner V1 keeps its original selection path.
+
 Install main with the vLLM revision in `.github/vllm-main-verified.commit`, CANN and matching custom operators as described above. Install the test dependencies from `requirements-dev.txt` in the current environment with `python -m pip install -r requirements-dev.txt`. The asynchronous SIT launcher needs pytest, pytest-asyncio, OpenAI and ModelScope even when serving a local snapshot.
 
 Download `Eco-Tech/GLM-5.1-w4a8` at revision `9e6baebede169f2daee1d1d73850c3cc479c75d4` from ModelScope. The YAML model name identifies the checkpoint. Supply the local snapshot directory and verify its contents before running. The `--revision` argument cannot verify a local directory. From the current checkout, create a configuration copy with the local model path and run the completion smoke test.
@@ -1490,14 +1492,14 @@ assert json.loads(call["function"]["arguments"]) == {"a": 14, "b": 17}
 
 #### Replaying the historical two-runner comparison
 
-The historical MRV1/MRV2 experiment belongs to vLLM Ascend commit `7d7cceaa1c779a5dafe6c0481f1db398f2ae6914`, with vLLM 0.33.0 at `4ba787ec9959e566d3b587a796dff07673324da5`, PyTorch 2.10.0+cpu, torch-npu 2.10.0.post7 and CANN 9.2.1. Its seeded sampler and environment switches belong to that checkout. Current main does not reproduce the historical numerical results, and setting its old runner switch does not restore MRV1.
+The historical MRV1/MRV2 experiment belongs to vLLM Ascend commit `f793e74cf982a5cab3b5a83e9123b4c4e08f9487`, with vLLM 0.33.0 at `4ba787ec9959e566d3b587a796dff07673324da5`, PyTorch 2.10.0+cpu, torch-npu 2.10.0.post7 and CANN 9.2.1. Its seeded sampler and environment switches belong to that checkout. Current main does not reproduce the historical numerical results, and setting its old runner switch does not restore MRV1.
 
 Keep the historical checkout separate and activate its Python environment, CANN and ATB. Pass `--repo-root` to the current tools to select the historical configuration and plugin. Real dual runs require the exact historical plugin and vLLM commits, clean plugin runtime sources, PyTorch 2.10.0+cpu and torch-npu 2.10.0.post7. Build the matching native extension and custom operators in that checkout. The launcher rejects a `vllm_ascend_C` extension resolved outside the selected package and records its path and SHA-256 in the manifest. Both servers use the selected checkout and the active Python interpreter.
 
 ```bash
 current_checkout=$PWD
 legacy_checkout=/path/to/vllm-ascend-25718-history
-legacy_ref=7d7cceaa1c779a5dafe6c0481f1db398f2ae6914
+legacy_ref=f793e74cf982a5cab3b5a83e9123b4c4e08f9487
 # A shallow checkout may lack this historical commit.
 if ! git cat-file -e "$legacy_ref^{commit}" 2>/dev/null; then
     git fetch --no-tags --depth=1 https://github.com/vllm-project/vllm-ascend.git "$legacy_ref"

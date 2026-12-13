@@ -240,7 +240,7 @@ def discover_configs(repo_root: Path) -> list[ConfigInfo]:
     if (repo_root / "vllm_ascend").is_dir() and not (repo_root / "vllm_ascend/worker/v1/model_runner.py").is_file():
         raise InputError(
             "this checkout has no MRV1 runtime; use --repo-root with the historical "
-            "7d7cceaa1 checkout. Current main cannot run an MRV1/MRV2 comparison"
+            "f793e74cf checkout. Current main cannot run an MRV1/MRV2 comparison"
         )
     model_dir, feature_dir = repo_root / GLM_MODEL_CONFIG_DIR, repo_root / FEATURE_CONFIG_DIR
     paths = sorted(model_dir.glob("*.yaml")) if model_dir.is_dir() else []

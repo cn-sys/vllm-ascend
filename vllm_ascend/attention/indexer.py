@@ -492,7 +492,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         parallel_config = get_current_vllm_config().parallel_config
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self._is_pcp_decode_sharded = parallel_config.pcp_shard_decode_requests
-        self._use_paired_rope = (
+        standard_bf16 = (
             HAS_TRITON
             and type(self) is AscendSFAIndexerBackend
             and not self.enable_sparse_li_quant
@@ -501,7 +501,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             and vllm_config.speculative_config is None
             and not self.use_pcp
             and parallel_config.decode_context_parallel_size == 1
-            and getattr(get_model_cls(vllm_config.model_config), "supports_paired_indexer_rope", False) is True
+        )
+        adapter = get_model_cls(vllm_config.model_config) if standard_bf16 else None
+        self._use_paired_rope = getattr(adapter, "supports_paired_indexer_rope", False) is True
+        self.causal_prefix_width = (
+            self.topk_tokens
+            if self.use_torch_npu_lightning_indexer and getattr(adapter, "supports_causal_index_prefix", False) is True
+            else 0
         )
         self._use_fused_cache_store = (
             type(self) is AscendSFAIndexerBackend

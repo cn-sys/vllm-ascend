@@ -1238,4 +1238,6 @@ def test_paired_rope_preserves_parallel_and_quantized_paths(monkeypatch, changes
     monkeypatch.setattr(indexer_module, "kv_cache_dtype_str_to_dtype", lambda *_: torch.int8)
     monkeypatch.setattr(AscendSFAIndexerBackend, "_build_cache_spec", lambda *_: object())
     monkeypatch.setattr(indexer_module, "AscendSFAIndexerCache", lambda owner, *_args, **_kwargs: owner)
-    assert AscendSFAIndexerBackend(indexer, changes.get("rope_dim", 64))._use_paired_rope is expected
+    backend = AscendSFAIndexerBackend(indexer, changes.get("rope_dim", 64))
+    assert backend._use_paired_rope is expected
+    assert backend.causal_prefix_width == (2048 if expected and backend.use_torch_npu_lightning_indexer else 0)
