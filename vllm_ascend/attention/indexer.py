@@ -231,6 +231,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             and parallel_config.decode_context_parallel_size == 1
             and not self.enable_sparse_li_quant
         )
+        self.causal_prefix_width = self.topk_tokens if self._use_paired_rope and self.qk_rope_head_dim > 0 else 0
         self._use_fused_cache_store = (
             type(self) is AscendSFAIndexerBackend
             and not self.use_pcp  # Keep PCP cache gathering and slot remapping on the existing path.
