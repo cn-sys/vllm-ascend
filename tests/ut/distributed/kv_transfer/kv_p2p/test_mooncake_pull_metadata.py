@@ -9,7 +9,6 @@ import dataclasses
 
 import pytest
 
-from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_connector as pull_connector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull import metadata
 
 TRANSFER_REQUEST_FIELDS = (
@@ -29,24 +28,7 @@ TRANSFER_REQUEST_FIELDS = (
     "local_block_ids_replicate_k",
     "remote_block_ids_replicate_k",
     "awaiting_kvs",
-)
-LEGACY_DICT_KEYS = (
-    "request_id",
-    "local_block_ids",
-    "remote_block_ids",
-    "local_block_ids_replicate_k",
-    "remote_block_ids_replicate_k",
-    "group_pulls",
-    "remote_engine_id",
-    "remote_request_id",
-    "remote_host",
-    "remote_handshake_port",
-    "num_computed_tokens",
-    "remote_port_send_num",
-    "all_task_done",
-    "shard_idx",
-    "remote_block_size",
-    "awaiting_kvs",
+    "planning_error",
 )
 REQ_META_FIELDS = (
     "local_block_ids",
@@ -69,32 +51,27 @@ REQ_META_FIELDS = (
 
 
 def _legacy_kwargs(**overrides):
+    # Literal D2RH queue order. Do not derive it from TransferRequest.
     kwargs = {
         "request_id": "req-1",
-        "remote_request_id": "remote-1",
         "local_block_ids": ([1, 2],),
         "remote_block_ids": ([3, 4],),
-        "group_pulls": [metadata.GroupPull(group_id=0, remote_tp_offset=0, num_group_pulls=1)],
-        "remote_engine_id": "engine-1",
-        "remote_host": "127.0.0.1",
-        "remote_handshake_port": 5555,
-        "remote_block_size": 16,
-        "remote_port_send_num": {5555: {"num": 1, "host": "127.0.0.1"}},
-        "num_computed_tokens": 8,
-        "all_task_done": True,
-        "shard_idx": 1,
         "local_block_ids_replicate_k": ([1],),
         "remote_block_ids_replicate_k": ([3],),
+        "group_pulls": [metadata.GroupPull(group_id=0, remote_tp_offset=0, num_group_pulls=1)],
+        "remote_engine_id": "engine-1",
+        "remote_request_id": "remote-1",
+        "remote_host": "127.0.0.1",
+        "remote_handshake_port": 5555,
+        "num_computed_tokens": 8,
+        "remote_port_send_num": {5555: {"num": 1, "host": "127.0.0.1"}},
+        "all_task_done": True,
+        "shard_idx": 1,
+        "remote_block_size": 16,
         "awaiting_kvs": False,
     }
     kwargs.update(overrides)
     return kwargs
-
-
-def test_legacy_import_surface_after_move():
-    assert pull_connector.ReqMeta is metadata.ReqMeta
-    assert pull_connector.GroupPull is metadata.GroupPull
-    assert pull_connector.MooncakeConnectorMetadata is metadata.MooncakeConnectorMetadata
 
 
 def test_req_meta_fields_unchanged():
@@ -127,19 +104,9 @@ def test_group_pull_frozen_and_defaults():
         group_pull.group_id = 2  # type: ignore[misc]
 
 
-def test_transfer_request_field_order_and_defaults():
-    assert tuple(field.name for field in dataclasses.fields(metadata.TransferRequest)) == TRANSFER_REQUEST_FIELDS
-    request = metadata.TransferRequest(**_legacy_kwargs())
-    assert request.remote_block_size == 16
-    assert request.remote_port_send_num == {5555: {"num": 1, "host": "127.0.0.1"}}
-    assert request.num_computed_tokens == 8
-    assert request.all_task_done is True
-    assert request.shard_idx == 1
-    assert request.local_block_ids_replicate_k == ([1],)
-    assert request.remote_block_ids_replicate_k == ([3],)
-    assert request.awaiting_kvs is False
-
-    minimal = metadata.TransferRequest(
+@pytest.fixture
+def minimal():
+    return metadata.TransferRequest(
         request_id="req",
         remote_request_id="remote",
         local_block_ids=(),
@@ -149,6 +116,17 @@ def test_transfer_request_field_order_and_defaults():
         remote_host="host",
         remote_handshake_port=1,
     )
+
+
+def test_transfer_request_field_order_and_defaults(minimal):
+    assert tuple(field.name for field in dataclasses.fields(metadata.TransferRequest)) == TRANSFER_REQUEST_FIELDS
+    legacy = _legacy_kwargs()
+    request = metadata.TransferRequest(**legacy)
+    for name, value in legacy.items():
+        assert getattr(request, name) == value, name
+    assert request.all_task_done is True
+    assert request.awaiting_kvs is False
+
     assert minimal.remote_block_size is None
     assert minimal.remote_port_send_num is None
     assert minimal.num_computed_tokens == 0
@@ -157,31 +135,20 @@ def test_transfer_request_field_order_and_defaults():
     assert minimal.local_block_ids_replicate_k is None
     assert minimal.remote_block_ids_replicate_k is None
     assert minimal.awaiting_kvs is True
+    assert minimal.planning_error is None
 
 
-def test_transfer_request_as_legacy_dict_keys_and_normalization():
+def test_transfer_request_as_legacy_dict_keys_and_normalization(minimal):
     legacy = _legacy_kwargs()
     request = metadata.TransferRequest(**legacy)
     payload = request.as_legacy_dict()
-    assert tuple(payload) == LEGACY_DICT_KEYS
-    assert payload["request_id"] == legacy["request_id"]
-    assert payload["local_block_ids"] is legacy["local_block_ids"]
-    assert payload["remote_block_ids"] is legacy["remote_block_ids"]
-    assert payload["group_pulls"] is legacy["group_pulls"]
-    assert payload["remote_port_send_num"] is legacy["remote_port_send_num"]
+    assert tuple(payload) == tuple(legacy)
+    assert payload == legacy
+    for name in ("local_block_ids", "remote_block_ids", "group_pulls", "remote_port_send_num"):
+        assert payload[name] is legacy[name], name
 
-    minimal = metadata.TransferRequest(
-        request_id="req",
-        remote_request_id="remote",
-        local_block_ids=(),
-        remote_block_ids=(),
-        group_pulls=[],
-        remote_engine_id="engine",
-        remote_host="host",
-        remote_handshake_port=1,
-    )
     minimal_payload = minimal.as_legacy_dict()
-    assert tuple(minimal_payload) == LEGACY_DICT_KEYS
+    assert tuple(minimal_payload) == tuple(legacy)
     assert minimal_payload["remote_port_send_num"] == {}
     assert minimal_payload["local_block_ids_replicate_k"] == tuple()
     assert minimal_payload["remote_block_ids_replicate_k"] == tuple()
@@ -226,26 +193,17 @@ def test_connector_metadata_add_new_req_unchanged():
         request_id="req-1",
         local_block_ids=([1, 2],),
         num_external_tokens=2,
-        kv_transfer_params=kv_transfer_params,
+        kv_transfer_params=kv_transfer_params.copy(),
         local_full_block_ids=([1],),
     )
     req_meta = connector_metadata.requests["req-1"]
     assert isinstance(req_meta, metadata.ReqMeta)
-    assert req_meta.local_block_ids == ([1, 2],)
-    assert req_meta.num_external_tokens == 2
-    assert req_meta.num_computed_tokens == 4
-    assert req_meta.remote_block_ids == ([7, 8],)
-    assert req_meta.remote_engine_id == "engine-1"
-    assert req_meta.remote_request_id == "remote-1"
-    assert req_meta.remote_host == "127.0.0.1"
-    assert req_meta.remote_port == 5555
-    assert req_meta.remote_pcp_size == 2
-    assert req_meta.remote_dcp_size == 2
-    assert req_meta.remote_ptp_size == 2
-    assert req_meta.remote_multi_nodes_meta_mapping == {"1": {"handshake_port": 5560}}
-    assert req_meta.num_prompt_blocks == 3
-    assert req_meta.remote_block_size == 16
-    assert req_meta.local_full_block_ids == ([1],)
+    assert dataclasses.asdict(req_meta) == {
+        **kv_transfer_params,
+        "local_block_ids": ([1, 2],),
+        "num_external_tokens": 2,
+        "local_full_block_ids": ([1],),
+    }
     assert req_meta.do_virtual is True
 
     connector_metadata.add_new_req(

@@ -3,6 +3,14 @@ import threading
 from vllm.logger import logger
 
 
+class BufferRegistrationError(RuntimeError):
+    """Registration failed with startup-owned regions still needing rollback."""
+
+    def __init__(self, error: Exception, remaining_regions: list[tuple[int, int]]):
+        super().__init__(str(error))
+        self.remaining_regions = remaining_regions
+
+
 class GlobalTE:
     def __init__(self):
         self.transfer_engine = None
@@ -68,8 +76,10 @@ class GlobalTE:
                     self.registered_buffers.append((ptr, size))
                     known_regions.add((ptr, size))
                     registered.append((ptr, size))
-            except Exception:
-                self._release_buffers(registered)
+            except Exception as error:
+                remaining = self._release_buffers(registered)
+                if remaining:
+                    raise BufferRegistrationError(error, remaining) from error
                 raise
             return registered
 

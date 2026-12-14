@@ -8,8 +8,7 @@ network handshake is required. No ZMQ sockets are created here.
 import queue
 import threading
 import time
-from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     SHUTDOWN_JOIN_TIMEOUT_SECONDS,
@@ -24,7 +23,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull import worker a
 
 def _make_worker(recv_thread, send_thread):
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-    worker._shutdown_complete = False
     worker._shutdown_lock = threading.Lock()
     worker.engine_id = "engine-test"
     worker.kv_recv_thread = recv_thread
@@ -32,51 +30,35 @@ def _make_worker(recv_thread, send_thread):
     return worker
 
 
-def _make_thread_mock(name, events, stop_error=None, join_error=None):
-    thread = MagicMock(name=name)
-    thread.name = name
+def _make_thread_mock():
+    thread = MagicMock(fatal_error=None)
     thread.is_alive.return_value = False
-
-    def _stop():
-        if stop_error is not None:
-            raise stop_error
-        events.append("stop:" + name)
-
-    def _join(timeout=None):
-        if join_error is not None:
-            raise join_error
-        events.append("join:" + name)
-
-    thread.stop.side_effect = _stop
-    thread.join.side_effect = _join
     return thread
 
 
 def test_worker_shutdown_stops_threads_and_resources():
-    events: list[Any] = []
-    send_thread = _make_thread_mock("send", events)
-    recv_thread = _make_thread_mock("recv", events)
-    recv_thread.executor = MagicMock()
-    recv_thread.executor.shutdown.side_effect = lambda wait: events.append("executor")
-    recv_thread.remote_socket_pool = MagicMock()
-    recv_thread.remote_socket_pool.close.side_effect = lambda: events.append("pool")
+    recv_thread, send_thread = _make_thread_mock(), _make_thread_mock()
+    teardown = MagicMock()
+    recv_thread.stop = teardown.stop_recv
+    send_thread.stop = teardown.stop_send
+    recv_thread.join = teardown.join_recv
+    send_thread.join = teardown.join_send
+    recv_thread.executor.shutdown = teardown.shutdown_executor
+    recv_thread.remote_socket_pool.close = teardown.close_pool
 
     worker = _make_worker(recv_thread, send_thread)
     worker.shutdown()
     worker.shutdown()
 
-    # Idempotent: every action ran exactly once despite two shutdown() calls.
-    assert recv_thread.stop.call_count == 1
-    assert send_thread.stop.call_count == 1
-    assert recv_thread.join.call_count == 1
-    assert send_thread.join.call_count == 1
-    assert recv_thread.executor.shutdown.call_count == 1
-    assert recv_thread.remote_socket_pool.close.call_count == 1
-    assert recv_thread.join.call_args.kwargs["timeout"] == SHUTDOWN_JOIN_TIMEOUT_SECONDS
-    assert send_thread.join.call_args.kwargs["timeout"] == SHUTDOWN_JOIN_TIMEOUT_SECONDS
-    recv_thread.executor.shutdown.assert_called_once_with(wait=True)
-    # Order: stop -> join -> executor -> socket pool.
-    assert events == ["stop:recv", "stop:send", "join:recv", "join:send", "executor", "pool"]
+    # Each action runs once, in order, even across repeated shutdowns.
+    assert teardown.mock_calls == [
+        call.stop_recv(),
+        call.stop_send(),
+        call.join_recv(timeout=SHUTDOWN_JOIN_TIMEOUT_SECONDS),
+        call.join_send(timeout=SHUTDOWN_JOIN_TIMEOUT_SECONDS),
+        call.shutdown_executor(wait=True),
+        call.close_pool(),
+    ]
 
 
 def test_worker_shutdown_without_registered_threads_is_safe():
@@ -86,34 +68,32 @@ def test_worker_shutdown_without_registered_threads_is_safe():
 
 
 def test_worker_shutdown_tolerates_resource_failures():
-    events: list[Any] = []
-    send_thread = _make_thread_mock("send", events, stop_error=RuntimeError("stop failed"))
-    recv_thread = _make_thread_mock("recv", events, join_error=RuntimeError("join failed"))
-    recv_thread.executor = MagicMock()
-    recv_thread.executor.shutdown.side_effect = RuntimeError("executor failed")
-    recv_thread.remote_socket_pool = MagicMock()
-    recv_thread.remote_socket_pool.close.side_effect = lambda: events.append("pool")
+    recv_thread, send_thread = _make_thread_mock(), _make_thread_mock()
+    send_thread.fatal_error = RuntimeError("send failed")
+    send_thread.stop.side_effect = RuntimeError("stop failed")
+    recv_thread.join.side_effect = RuntimeError("join failed")
 
     worker = _make_worker(recv_thread, send_thread)
     worker.shutdown()  # best-effort: exceptions are logged, never raised
 
     # Still try joining every thread, but do not close resources that may be in use.
-    assert send_thread.join.call_count == 1
+    assert worker.get_thread_fatal_error() is send_thread.fatal_error
+    send_thread.stop.assert_called_once_with()
+    recv_thread.join.assert_called_once_with(timeout=SHUTDOWN_JOIN_TIMEOUT_SECONDS)
+    send_thread.join.assert_called_once_with(timeout=SHUTDOWN_JOIN_TIMEOUT_SECONDS)
     recv_thread.executor.shutdown.assert_not_called()
     recv_thread.remote_socket_pool.close.assert_not_called()
-    assert worker._startup_rollback_unsafe is True
-    assert worker._shutdown_complete is True
+    assert not worker._can_rollback_registration()
+    assert worker._shutdown_started and not worker.shutdown_complete
 
 
 def test_worker_shutdown_bounds_hanging_recv_executor(monkeypatch):
     """A stuck in-flight native transfer must not hang worker shutdown."""
-    events: list[Any] = []
-    send_thread = _make_thread_mock("send", events)
-    recv_thread = _make_thread_mock("recv", events)
+    recv_thread, send_thread = _make_thread_mock(), _make_thread_mock()
     release = threading.Event()
-    recv_thread.executor = MagicMock()
     recv_thread.executor.shutdown.side_effect = lambda wait: release.wait()
-    recv_thread.remote_socket_pool = MagicMock()
+    closed = threading.Event()
+    recv_thread.remote_socket_pool.close.side_effect = closed.set
     worker = _make_worker(recv_thread, send_thread)
     monkeypatch.setattr(base_worker, "SHUTDOWN_JOIN_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(pull_worker, "SHUTDOWN_JOIN_TIMEOUT_SECONDS", 0.05)
@@ -128,15 +108,42 @@ def test_worker_shutdown_bounds_hanging_recv_executor(monkeypatch):
     try:
         assert not shutdown_worker.is_alive(), "shutdown() blocked on the stuck recv executor"
         assert time.monotonic() - started < 2.0
+        worker.shutdown()
+        assert recv_thread.executor.shutdown.call_count == 1
+        recv_thread.remote_socket_pool.close.assert_not_called()
+        assert worker.shutdown_complete is False
+        assert not worker._can_rollback_registration()
     finally:
         release.set()
         shutdown_worker.join(timeout=5.0)
 
     assert recv_thread.executor.shutdown.call_count == 1
     assert any("did not shut down" in str(item.args[0]) for item in warning.call_args_list)
-    assert worker._shutdown_complete is True
+    assert closed.wait(2)
+    worker.shutdown()
+    worker.shutdown()
+    assert worker.shutdown_complete is True
+    assert worker._can_rollback_registration()
+    recv_thread.executor.shutdown.assert_called_once_with(wait=True)
+    recv_thread.remote_socket_pool.close.assert_called_once_with()
+
+
+def test_connector_retries_failed_executor_before_closing_pool():
+    recv_thread = _make_thread_mock()
+    recv_thread.executor.shutdown.side_effect = [RuntimeError("executor failed"), None]
+    worker = _make_worker(recv_thread, None)
+    connector = MooncakeConnector.__new__(MooncakeConnector)
+    connector.connector_worker = worker
+    connector.connector_scheduler = None
+
+    connector.shutdown()
     recv_thread.remote_socket_pool.close.assert_not_called()
-    assert worker._startup_rollback_unsafe is True
+    assert not worker._can_rollback_registration()
+    connector.shutdown()
+    connector.shutdown()
+    assert worker._can_rollback_registration()
+    assert recv_thread.executor.shutdown.call_count == 2
+    recv_thread.remote_socket_pool.close.assert_called_once_with()
 
 
 def test_connector_shutdown_delegates_and_is_idempotent():
@@ -161,44 +168,51 @@ def test_connector_shutdown_scheduler_side_is_safe():
     connector.connector_scheduler.shutdown.assert_not_called()
 
 
-def test_recving_thread_stop_exits_run_loop():
+def _make_recving_thread():
     thread = KVCacheRecvingThread.__new__(KVCacheRecvingThread)
     thread._stop_event = threading.Event()
     thread.request_queue = queue.Queue()
     thread.ready_event = threading.Event()
-    thread._submit_request = MagicMock()
+    return thread
 
+
+def test_recving_thread_stop_exits_run_loop():
+    thread = _make_recving_thread()
+    thread._submit_request = MagicMock()
     runner = threading.Thread(target=thread.run, name="KVCacheRecvingThreadTest")
     runner.start()
-    assert thread.ready_event.wait(2.0)
-    thread.stop()
-    runner.join(2.0)
+    try:
+        assert thread.ready_event.wait(2.0)
+    finally:
+        thread.stop()
+        runner.join(2.0)
     assert not runner.is_alive()
-    assert thread._submit_request.call_count == 0
+    thread._submit_request.assert_not_called()
 
 
 def test_recving_thread_run_consumes_requests_and_none_marker():
-    thread = KVCacheRecvingThread.__new__(KVCacheRecvingThread)
-    thread._stop_event = threading.Event()
-    thread.request_queue = queue.Queue()
-    thread.ready_event = threading.Event()
-    received: list[Any] = []
-    thread._submit_request = received.append
+    thread = _make_recving_thread()
+    received = []
+    consumed = threading.Event()
 
+    def submit(request):
+        received.append(request)
+        if len(received) == 2:
+            consumed.set()
+
+    thread._submit_request = submit
     thread.request_queue.put({"request_id": "r1"})
     thread.request_queue.put(None)
     thread.request_queue.put({"request_id": "r2"})
 
     runner = threading.Thread(target=thread.run, name="KVCacheRecvingThreadConsumeTest")
     runner.start()
-    assert thread.ready_event.wait(2.0)
-    deadline = threading.Event()
-    for _ in range(100):
-        if len(received) == 2:
-            break
-        deadline.wait(0.02)
-    thread.stop()
-    runner.join(2.0)
+    try:
+        assert thread.ready_event.wait(2.0)
+        assert consumed.wait(2.0)
+    finally:
+        thread.stop()
+        runner.join(2.0)
     assert not runner.is_alive()
     assert received == [{"request_id": "r1"}, {"request_id": "r2"}]
 

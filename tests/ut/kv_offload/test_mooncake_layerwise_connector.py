@@ -187,7 +187,7 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
             local_block_ids=[[5, 8]],
             token_ids=[1, 2, 3],
             remote_block_ids=[[10, 20]],
-            remote_block_size=[[16]],
+            remote_block_size=[16],
             remote_engine_id="remote_engine",
             remote_host="127.0.0.1",
             remote_port=7777,
@@ -755,10 +755,16 @@ class TestKVCacheRecvingLayerThread(unittest.TestCase):
             th.task_tracker["reqX"] = set()
             th.request_map = MagicMock()
 
-        th.update_failed_task("reqX")
+        th.update_failed_task("reqX", 2, "path1")
+        with th.lock:
+            self.assertIn("reqX", th.task_tracker)
+            self.assertNotIn("reqX", th.failed_requests)
+            self.assertNotIn("reqX", th.done_requests)
+        th.update_done_task("reqX", 2, "path2")
         with th.lock:
             self.assertNotIn("reqX", th.task_tracker)
             self.assertIn("reqX", th.failed_requests)
+            self.assertIn("reqX", th.done_requests)
 
     def test_update_done_task_aggregates_by_pd_head_ratio(self):
         th = KVCacheRecvingLayerThread(
@@ -1166,71 +1172,42 @@ class TestMooncakeLayerwiseConnectorScheduler_More(unittest.TestCase):
         self.assertEqual(len(self.scheduler._reqs_need_recv), 0)
 
     def test_build_connector_meta_accumulates_cached_blocks(self):
-        req_meta = MagicMock(spec=SendReqInfo)
-        req_meta.local_block_ids = [[1, 2, 3]]
-        req_meta.local_transferred_tokens = 50
-        req_meta.local_computed_tokens = 75
-        req_meta.request = MagicMock()
-        req_meta.extend_local_block_ids = MagicMock()
-        req_meta.update_computed_tokens = MagicMock()
-        req_meta.update_transferred_tokens = MagicMock()
-        req_meta.unpack = MagicMock(
-            return_value=(
-                req_meta.local_block_ids,
-                req_meta.local_transferred_tokens,
-                req_meta.local_computed_tokens,
-                req_meta.request,
-            )
-        )
+        info = SendReqInfo([[1, 2, 3]], 0, 0, MockRequest("req_b2"))
+        self.scheduler._reqs_need_send_layerwise["req_b2"] = info
+        out = _MockSchedulerOutput(cached_req_ids=["req_b2"], cached_new_block_ids=[([4, 5],)], cached_num_computed=[4])
 
-        self.scheduler._reqs_need_send_layerwise["req_b2"] = req_meta
-
-        out = _MockSchedulerOutput(
-            cached_req_ids=["req_b2"],
-            cached_new_block_ids=[([[3, 4]],)],
-            cached_num_computed=[4],
-            new_reqs=[],
-            num_sched={},
-        )
         meta = self.scheduler.build_connector_meta(out)
-        self.assertEqual(len(meta.requests), 0)
 
-    @patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.threads.group_contiguous_ids")
-    def test_build_connector_meta_emits_when_tokens_reach_total(self, mock_group_concurrent_contiguous):
-        send_req_info = MagicMock(spec=SendReqInfo)
-        send_req_info.local_block_ids = [[1, 2, 3]]
-        send_req_info.local_transferred_tokens = 50
-        send_req_info.local_computed_tokens = 75
-        send_req_info.request = MagicMock()
-        send_req_info.request.kv_transfer_params = {
-            "remote_block_ids": [[4, 5]],
-            "remote_block_size": [[16]],
-            "remote_cached_tokens": 100,
-        }
-        send_req_info.request.all_token_ids = list(range(80))
-        send_req_info.extend_local_block_ids = MagicMock()
-        send_req_info.update_computed_tokens = MagicMock()
-        send_req_info.update_transferred_tokens = MagicMock()
-        send_req_info.unpack = MagicMock(
-            return_value=(
-                send_req_info.local_block_ids,
-                send_req_info.local_transferred_tokens,
-                send_req_info.local_computed_tokens,
-                send_req_info.request,
-            )
-        )
+        self.assertEqual(info.local_block_ids, [[1, 2, 3, 4, 5]])
+        self.assertEqual(meta.requests, {})
 
-        self.scheduler._reqs_need_send_layerwise["req_b3"] = send_req_info
+    def test_build_connector_meta_emits_when_tokens_reach_total(self):
+        params = {"remote_block_ids": [[4, 5]], "remote_block_size": [[16]], "remote_cached_tokens": 16}
+        request = MockRequest("req_b3", prompt_token_ids=list(range(32)), kv_transfer_params=params)
+        pending = self.scheduler._reqs_need_send_layerwise
+        pending["req_b3"] = SendReqInfo([[1]], 0, 18, request)
         out = _MockSchedulerOutput(
             cached_req_ids=["req_b3"],
-            cached_new_block_ids=[([[50]],)],
-            cached_num_computed=[8],
-            new_reqs=[MagicMock(req_id="other", num_computed_tokens=0)],
-            num_sched={"req_b3": 4},
+            cached_new_block_ids=[([50],)],
+            cached_num_computed=[18],
+            new_reqs=[SimpleNamespace(req_id="other", num_computed_tokens=0)],
+            num_sched={"req_b3": 8, "other": 1},
+            scheduled_spec_decode_tokens={"req_b3": [7, 8]},
         )
         meta = self.scheduler.build_connector_meta(out)
-        send_req_info.extend_local_block_ids.assert_called_once_with(([[50]],))
-        self.assertIn("req_b3", meta.requests)
+        self.assertEqual(list(meta.requests), ["req_b3"])
+        first = meta.requests["req_b3"]
+        self.assertEqual(first.local_block_ids, [[1, 50]])
+        self.assertEqual(first.remote_cache_tokens, 16)
+        self.assertEqual((first.local_transed_tokens, first.local_computed_tokens), (16, 24))
+        self.assertFalse(first.chunk_finish)
+        self.assertIn("req_b3", pending)
+
+        final = _MockSchedulerOutput(cached_req_ids=["req_b3"], cached_num_computed=[24], num_sched={"req_b3": 8})
+        last = self.scheduler.build_connector_meta(final).requests["req_b3"]
+        self.assertEqual((last.local_transed_tokens, last.local_computed_tokens), (16, 32))
+        self.assertTrue(last.chunk_finish)
+        self.assertNotIn("req_b3", pending)
 
     def test_request_finished_returns_false_none(self):
         ok, params = self.scheduler.request_finished(MockRequest("req_fin"), [1, 2])
@@ -1240,21 +1217,21 @@ class TestMooncakeLayerwiseConnectorScheduler_More(unittest.TestCase):
 
 class TestHelperFunctions(unittest.TestCase):
     def test_group_concurrent_contiguous(self):
-        src: list[int] = [1, 2, 3, 5, 6]
-        dst: list[int] = [10, 11, 12, 14, 15]
-        src_groups, dst_groups = group_concurrent_contiguous(src, dst)
-        self.assertEqual(len(src_groups), 2)
-        self.assertEqual(src_groups[0], [1, 2, 3])
-        self.assertEqual(src_groups[1], [5, 6])
-        self.assertEqual(dst_groups[0], [10, 11, 12])
-        self.assertEqual(dst_groups[1], [14, 15])
+        src = [1, 2, 3, 5, 6]
+        self.assertEqual(group_concurrent_contiguous(src), ([[1, 2, 3], [5, 6]], []))
+        self.assertEqual(group_concurrent_contiguous(src, []), ([[1, 2, 3], [5, 6]], []))
+        self.assertEqual(
+            group_concurrent_contiguous(src, [10, 11, 12, 14, 15]),
+            ([[1, 2, 3], [5, 6]], [[10, 11, 12], [14, 15]]),
+        )
+        # A gap in either sequence forces a boundary in both.
+        self.assertEqual(
+            group_concurrent_contiguous(src, [10, 12, 13, 14, 15]),
+            ([[1], [2, 3], [5, 6]], [[10], [12, 13], [14, 15]]),
+        )
 
     def test_group_concurrent_contiguous_empty(self):
-        src: list[int] = []
-        dst: list[int] = []
-        src_groups, dst_groups = group_concurrent_contiguous(src, dst)
-        self.assertEqual(src_groups, [])
-        self.assertEqual(dst_groups, [])
+        self.assertEqual(group_concurrent_contiguous([], []), ([], []))
 
     def test_string_to_int64_hash(self):
         hash1 = string_to_int64_hash("test_string")
@@ -1598,6 +1575,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
         self.connector.connector_worker = self.worker
         # Completion polling is unrelated to step initialization and requires
         # background transfer threads. Keep the real bind/load/save hooks.
+        self.worker.wait_for_save = MagicMock()
         self.connector.get_transfer_results = MagicMock()
         self.connector.get_block_ids_with_load_errors = MagicMock(return_value=set())
         self.connector.get_kv_connector_stats = MagicMock(return_value=None)
@@ -1660,6 +1638,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
                 self.assertEqual(self.worker.current_layer, 2)
                 self.assertEqual(self.worker._get_kv_split_metadata.call_count, step + 1)
                 runner.finalize_step()
+                self.assertEqual(self.worker.wait_for_save.call_count, step + 1)
                 self.assertFalse(self.connector.has_connector_metadata())
 
     @unittest.skipUnless(
@@ -1801,11 +1780,25 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         for p in self.patches:
             p.stop()  # type: ignore
 
+    def test_validation_failure_releases_worker_cache_views(self):
+        worker = MooncakeLayerwiseConnectorWorker(self.vllm_config, self.kv_cache_config, self.engine_id)
+        with (
+            patch(f"{worker.__module__}.validate_register_region_count", side_effect=ValueError("too many regions")),
+            self.assertRaisesRegex(ValueError, "too many regions"),
+        ):
+            worker.register_kv_caches(self.kv_caches)
+        self.assertFalse(worker.kv_caches)
+        self.assertTrue(self.kv_caches)
+        self.assertTrue(worker.shutdown_complete)
+
     def test_register_kv_caches_producer(self):
         self.vllm_config.kv_transfer_config.is_kv_producer = True
         self.vllm_config.kv_transfer_config.is_kv_consumer = False
         worker = MooncakeLayerwiseConnectorWorker(self.vllm_config, self.kv_cache_config, self.engine_id)
         worker.register_kv_caches(self.kv_caches)
+        self.assertIsNot(worker.kv_caches, self.kv_caches)
+        self.kv_caches.clear()
+        self.assertEqual(len(worker.kv_caches), 1)
         self.assertEqual(len(worker.layer_metadata), 1)
         self.assertIsNotNone(worker.kv_send_layer_thread)
         self.assertIsNone(worker.kv_recv_layer_thread)

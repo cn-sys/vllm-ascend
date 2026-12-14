@@ -2,12 +2,14 @@
 """V1 pull/layerwise PD output parity and cache reuse on two or four NPUs."""
 
 import json
+import random
+import socket
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 import pytest
 import requests
 from vllm.transformers_utils.utils import maybe_model_redirect
-from vllm.utils.network_utils import get_open_port
 
 from tests.e2e import conftest as pd_utils
 from tests.e2e.conftest import DisaggPDProxy, RemotePDServer, wait_until_npu_memory_free
@@ -22,7 +24,23 @@ PROMPTS = [
 pytestmark = pytest.mark.e2e_model(MODEL)
 
 
-def _complete(port: int, model: str, prompt: str) -> tuple[str, str]:
+def _pd_port_base(tp_size: int) -> int:
+    # Ascend Direct can reserve 20000 through 35999. Probe the three HTTP
+    # endpoints and both TP handshake ranges together to avoid collisions.
+    count = 3 + 2 * tp_size
+    for _ in range(32):
+        base = random.randint(36000, 65536 - count)
+        with ExitStack() as sockets:
+            try:
+                for port in range(base, base + count):
+                    sockets.enter_context(socket.socket()).bind(("", port))
+            except OSError:
+                continue
+            return base
+    raise RuntimeError(f"Could not find {count} consecutive free ports for Mooncake PD")
+
+
+def _completions(port: int, model: str, prompt: str | list[str]) -> list[tuple[str, str]]:
     with requests.Session() as session:
         session.trust_env = False
         response = session.post(
@@ -38,9 +56,15 @@ def _complete(port: int, model: str, prompt: str) -> tuple[str, str]:
             timeout=180,
         )
         response.raise_for_status()
-        choice = response.json()["choices"][0]
-        assert choice["text"], "empty completion"
-        return choice["text"], choice["finish_reason"]
+        choices = sorted(response.json()["choices"], key=lambda choice: choice["index"])
+        expected_count = len(prompt) if isinstance(prompt, list) else 1
+        assert [choice["index"] for choice in choices] == list(range(expected_count))
+        assert all(choice["text"] for choice in choices), "empty completion"
+        return [(choice["text"], choice["finish_reason"]) for choice in choices]
+
+
+def _complete(port: int, model: str, prompt: str) -> tuple[str, str]:
+    return _completions(port, model, prompt)[0]
 
 
 @pytest.mark.parametrize(
@@ -60,7 +84,8 @@ def _complete(port: int, model: str, prompt: str) -> tuple[str, str]:
 @wait_until_npu_memory_free()
 def test_mooncake_v1_output_parity(connector, tp_size, monkeypatch):
     model = maybe_model_redirect(MODEL)
-    p_port, d_port, proxy_port = get_open_port(), get_open_port(), get_open_port()
+    p_port = _pd_port_base(tp_size)
+    d_port, proxy_port, kv_base = p_port + 1, p_port + 2, p_port + 3
     if connector == "MooncakeLayerwiseConnector":
         monkeypatch.setattr(
             pd_utils,
@@ -68,7 +93,7 @@ def test_mooncake_v1_output_parity(connector, tp_size, monkeypatch):
             pd_utils.DISAGG_PD_PROXY_SCRIPT.with_name("load_balance_proxy_layerwise_server_example.py"),
         )
     servers = []
-    for port, role, kv_port in ((p_port, "kv_producer", 26770), (d_port, "kv_consumer", 26970)):
+    for port, role, kv_port in ((p_port, "kv_producer", kv_base), (d_port, "kv_consumer", kv_base + tp_size)):
         servers.append(
             [
                 model,
@@ -112,6 +137,15 @@ def test_mooncake_v1_output_parity(connector, tp_size, monkeypatch):
     ):
         # Ordinary inference on P supplies the reference without a third model.
         expected = [_complete(p_port, model, prompt) for prompt in PROMPTS]
+        if connector == "MooncakeLayerwiseConnector":
+            # One HTTP request with multiple children exercises D destinations
+            # and terminal IDs independently of the concurrent requests below.
+            assert _completions(proxy_port, model, PROMPTS) == expected
+            # The two continuations share full blocks already cached by D.
+            # Only their distinct suffixes need to be transferred.
+            continuations = [PROMPTS[-1] + suffix for suffix in (" in English", " in French")]
+            references = [_complete(p_port, model, prompt) for prompt in continuations]
+            assert _completions(proxy_port, model, continuations) == references
         assert [_complete(proxy_port, model, prompt) for prompt in PROMPTS] == expected
         # Repeat prompts concurrently to exercise cached blocks and request isolation.
         with ThreadPoolExecutor(max_workers=len(PROMPTS)) as pool:

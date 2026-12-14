@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MooncakeConnectorScheduler (moved out of the entry module).
-
-Pure code movement: the class keeps every method verbatim and imports the
-vllm/vllm_ascend modules directly, never the entry module.
-"""
+"""Schedule Mooncake V1 pull transfers and producer block handoffs."""
 
 import math
 import time
@@ -84,6 +80,7 @@ class MooncakeConnectorScheduler(MooncakeConnectorSchedulerBase):
         # the scheduler. Used to make metadata passed to Worker.
         self._reqs_need_recv: dict[str, tuple[Request, BlockIds, BlockIds, int]] = {}
         self._reqs_need_send: dict[str, float] = {}
+        self._discarded_sends: set[str] = set()
         self._reqs_in_batch: set[str] = set()
 
         # master-slave meta information for cross-nodes
@@ -177,8 +174,7 @@ class MooncakeConnectorScheduler(MooncakeConnectorSchedulerBase):
 
         if params is not None and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
-            token_ids = request.prompt_token_ids or []
-            actual = self._state_prefill_token_count(len(token_ids))
+            actual = self._state_prefill_token_count(self._prompt_length(request))
             params["num_computed_tokens"] = num_computed_tokens
             count = max(actual - num_computed_tokens, 0)
             if count > 0:
@@ -240,10 +236,18 @@ class MooncakeConnectorScheduler(MooncakeConnectorSchedulerBase):
         self._reqs_need_recv.clear()
         meta.requests_to_send = self._reqs_need_send
         self._reqs_need_send = {}
+        meta.discarded_sends = self._discarded_sends
+        self._discarded_sends = set()
         meta.reqs_in_batch = self._reqs_in_batch
         self._reqs_in_batch = set()
 
         return meta
+
+    def _discard_send(self, request_id: str) -> None:
+        # Cancel registration in this batch and retire any registration
+        # already dispatched to workers for an earlier prefill chunk.
+        self._reqs_in_batch.discard(request_id)
+        self._discarded_sends.add(request_id)
 
     def request_finished(
         self,
@@ -283,17 +287,23 @@ class MooncakeConnectorScheduler(MooncakeConnectorSchedulerBase):
             params["do_remote_prefill"] = False
             return False, None
 
-        if not params.get("do_remote_decode") or request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
+        if not params.get("do_remote_decode"):
+            return False, None
+        if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
+            self._discard_send(request.request_id)
             return False, None
 
-        num_prompt_blocks = math.ceil(len(request.prompt_token_ids) / self.block_size)
-        computed_block_ids = self._get_transfer_block_ids(block_ids, len(request.prompt_token_ids))
+        prompt_length = self._prompt_length(request)
+        num_prompt_blocks = math.ceil(prompt_length / self.block_size)
+        computed_block_ids = self._get_transfer_block_ids(block_ids, prompt_length)
         computed_block_ids = self._get_swa_transfer_block_ids(computed_block_ids)
         computed_block_lens = [len(block_id_list) for block_id_list in computed_block_ids]
         delay_free_blocks = sum(computed_block_lens) > 0
         if delay_free_blocks:
             logger.info("Delaying free of %d blocks for request %s", sum(computed_block_lens), request.request_id)
             self._reqs_need_send[request.request_id] = time.time()
+        else:
+            self._discard_send(request.request_id)
 
         return delay_free_blocks, dict(
             do_remote_prefill=True,

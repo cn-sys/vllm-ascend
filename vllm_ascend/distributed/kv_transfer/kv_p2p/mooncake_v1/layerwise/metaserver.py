@@ -18,14 +18,23 @@ from vllm.logger import logger
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-# The metaserver round trip is normally sub-second. A 30 s read timeout leaves
-# ample headroom while still bounding a hang; 5 s covers the TCP/TLS handshake
-# and a connection-pool wait. The retry loop below makes at most three
-# attempts, so an unreachable metaserver cannot block a request forever.
+# The example metaserver can await producer dispatch/inference before replying.
+# A read timeout is therefore not proof that P never started. Five seconds
+# covers the TCP/TLS handshake and a connection-pool wait. Only failures before dispatch can be retried;
+# replaying a POST after a read/write failure could launch a second producer.
 METASERVER_CONNECT_TIMEOUT_SECONDS = 5.0
 METASERVER_READ_TIMEOUT_SECONDS = 30.0
 METASERVER_WRITE_TIMEOUT_SECONDS = 30.0
 METASERVER_POOL_TIMEOUT_SECONDS = 5.0
+METASERVER_CONNECT_ATTEMPTS = 3
+
+
+class MetaserverError(RuntimeError):
+    """A failed registration and whether it is safe to release receive blocks."""
+
+    def __init__(self, message: str, *, definitely_not_dispatched: bool) -> None:
+        super().__init__(message)
+        self.definitely_not_dispatched = definitely_not_dispatched
 
 
 def _build_metaserver_timeout() -> httpx.Timeout:
@@ -65,17 +74,25 @@ class MetaserverClient:
         self._closed = False
 
     def access(self, url, message) -> None:
-        success = False
-        retry = 0
-        while retry < 3 and success is False:
-            retry += 1
+        if self._closed:
+            raise MetaserverError("Metaserver client is closed", definitely_not_dispatched=True)
+        if not isinstance(url, (str, httpx.URL)):
+            raise MetaserverError("Metaserver URL must be a string or httpx.URL", definitely_not_dispatched=True)
+        for attempt in range(1, METASERVER_CONNECT_ATTEMPTS + 1):
             try:
-                self._client.post(url, json=message)
-                success = True
-            except Exception as e:
-                logger.error("Failed to connect to metaserver. url=%s, retry=%d. ", url, retry)
-                if retry == 3:
-                    raise e
+                response = self._client.post(url, json=message)
+                response.raise_for_status()
+                return
+            except Exception as error:
+                retryable = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+                definitely_not_dispatched = retryable or isinstance(
+                    error, (httpx.InvalidURL, httpx.UnsupportedProtocol)
+                )
+                logger.error("Metaserver registration failed. url=%s, attempt=%d, error=%s", url, attempt, error)
+                if retryable and attempt < METASERVER_CONNECT_ATTEMPTS:
+                    continue
+                # HTTP errors can follow dispatch. Wait for P's terminal signal.
+                raise MetaserverError(str(error), definitely_not_dispatched=definitely_not_dispatched) from error
 
     def close(self) -> None:
         """Close the underlying client once; idempotent and best effort."""
@@ -88,4 +105,4 @@ class MetaserverClient:
             logger.warning("Failed to close metaserver client. error=%s. ", e)
 
 
-__all__ = ["MetaserverClient"]
+__all__ = ["MetaserverClient", "MetaserverError"]

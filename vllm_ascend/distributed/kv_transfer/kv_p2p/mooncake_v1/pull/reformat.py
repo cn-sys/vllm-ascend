@@ -1,12 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pull-side KV cache reformat subsystem.
-
-These helpers used to live inside the pull connector's KV cache receiving
-thread. They are moved verbatim into a mixin so the receiving thread can inherit
-them while the module that owns the thread stays focused on transfer execution.
-The mixin only reads and writes the host thread state through self; it never
-imports the entry module (that would create an import cycle).
-"""
+"""Pull-side KV cache reformatting for the receiving thread."""
 
 from typing import Any
 
@@ -16,12 +9,13 @@ from vllm.logger import logger
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.mamba import conv_state_slices
 from vllm_ascend.utils import enable_custom_op
 
-# Late-bound by the pull entry module once MooncakeConnectorWorker exists.
-# The moved method bodies keep the original qualifier verbatim, and importing
-# the entry module here would create a cycle.
-MooncakeConnectorWorker: Any = None
+
+def group_skip_kv_reformat(group_spec: dict[str, Any]) -> bool:
+    # The SFA index cache stores keys only and cannot use the K/V transpose.
+    return group_spec.get("kv_cache_spec_type") == "AscendSFAIndexerCacheSpec"
 
 
 class KvCacheReformatMixin:
@@ -71,8 +65,7 @@ class KvCacheReformatMixin:
                 num_group_pulls,
                 layer_indices,
             ) in ready_attention_group_reformat_block_ids
-            if num_group_pulls > 1
-            and not MooncakeConnectorWorker._group_skip_kv_reformat(self.kv_group2layeridx[group_idx][0])
+            if num_group_pulls > 1 and not group_skip_kv_reformat(self.kv_group2layeridx[group_idx][0])
         ]
 
         if self.is_hma_required:
@@ -109,7 +102,7 @@ class KvCacheReformatMixin:
         use_fused_op = get_ascend_config().enable_transpose_kv_cache_by_block
         for group_idx, reformat_block_ids, _, layer_indices in ready_attention_group_reformat_block_ids:
             group_spec = self.kv_group2layeridx[group_idx][0]
-            if MooncakeConnectorWorker._group_skip_kv_reformat(group_spec):
+            if group_skip_kv_reformat(group_spec):
                 continue
             group_kv_caches = self._get_group_kv_caches(group_idx, layer_indices)
             if not group_kv_caches:
@@ -204,46 +197,22 @@ class KvCacheReformatMixin:
             return
 
         conv_shape = group_spec["shapes"][0]
-        conv_dtype_size = group_spec["dtype_sizes"][0]
-
-        hf_text_config = self.vllm_config.model_config.hf_text_config
-        linear_attn_config = getattr(hf_text_config, "linear_attn_config", None)
-        if linear_attn_config is not None:
-            projection_width = linear_attn_config["num_heads"] * linear_attn_config["head_dim"]
-            remote_conv_sizes = [projection_width // remote_tp_size] * 3
-        else:
-            remote_num_key_heads = hf_text_config.linear_num_key_heads // remote_tp_size
-            remote_num_value_heads = hf_text_config.linear_num_value_heads // remote_tp_size
-            remote_conv_sizes = [
-                remote_num_key_heads * hf_text_config.linear_key_head_dim,
-                remote_num_key_heads * hf_text_config.linear_key_head_dim,
-                remote_num_value_heads * hf_text_config.linear_value_head_dim,
-            ]
-
-        remote_conv_width = sum(remote_conv_sizes)
-        remote_conv_offsets = [0, remote_conv_sizes[0], sum(remote_conv_sizes[:2])]
-        if is_conv_state_dim_first():
-            state_len = conv_shape[1]
-            for remote_conv_offset, remote_conv_size in zip(remote_conv_offsets, remote_conv_sizes):
-                local_addr_offset = (
-                    (remote_conv_offset * tp_ratio + remote_tp_offset * remote_conv_size) * state_len * conv_dtype_size
-                )
-                remote_addr_offset = remote_conv_offset * state_len * conv_dtype_size
-                src_list.append(local_conv_addr + local_block_id * local_conv_stride + local_addr_offset)
-                dst_list.append(remote_conv_addr + remote_block_id * remote_conv_stride + remote_addr_offset)
-                length_list.append(remote_conv_size * state_len * conv_dtype_size)
-        else:
-            state_len = conv_shape[0]
-            for state_idx in range(state_len):
-                for remote_conv_offset, remote_conv_size in zip(remote_conv_offsets, remote_conv_sizes):
-                    remote_addr_offset = (state_idx * remote_conv_width + remote_conv_offset) * conv_dtype_size
-                    local_addr_offset = (
-                        (state_idx * remote_conv_width + remote_conv_offset) * tp_ratio
-                        + remote_tp_offset * remote_conv_size
-                    ) * conv_dtype_size
-                    src_list.append(local_conv_addr + local_block_id * local_conv_stride + local_addr_offset)
-                    dst_list.append(remote_conv_addr + remote_block_id * remote_conv_stride + remote_addr_offset)
-                    length_list.append(remote_conv_size * conv_dtype_size)
+        dim_first = is_conv_state_dim_first()
+        width, state_len = conv_shape if dim_first else reversed(conv_shape)
+        # A pull passes the local D buffers first and the remote P buffers second.
+        for p_offset, d_offset, length in conv_state_slices(
+            self.vllm_config.model_config.hf_text_config,
+            producer_tp=remote_tp_size,
+            tp_ratio=tp_ratio,
+            shard=remote_tp_offset,
+            state_len=state_len,
+            producer_width=width // tp_ratio,
+            dim_first=dim_first,
+            item_size=group_spec["dtype_sizes"][0],
+        ):
+            src_list.append(local_conv_addr + local_block_id * local_conv_stride + d_offset)
+            dst_list.append(remote_conv_addr + remote_block_id * remote_conv_stride + p_offset)
+            length_list.append(length)
 
         src_list.append(
             local_ssm_addr + local_block_id * local_ssm_stride + remote_tp_offset * local_ssm_len // tp_num_need_pulls

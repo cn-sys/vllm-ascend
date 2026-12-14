@@ -1,4 +1,3 @@
-# mypy: ignore-errors
 # SPDX-License-Identifier: Apache-2.0
 """Data-plane threads of the layerwise mooncake V1 connector.
 
@@ -15,13 +14,13 @@ from collections.abc import Callable
 
 import msgspec
 import numpy as np
-import numpy.typing as npt
 import torch
 import zmq
 from mooncake.engine import TransferEngine  # type: ignore
 from vllm.config import VllmConfig
 from vllm.distributed.parallel_state import get_world_group
 from vllm.logger import logger
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.network_utils import get_ip, make_zmq_path
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MambaSpec
@@ -32,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.constants imp
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.endpoints import (
     layerwise_handshake_port,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.mamba import conv_state_slices
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.protocol import (
     DONE_SENDING_MSG,
     FAILED_SENDING_MSG,
@@ -39,11 +39,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.protocol impo
     LayerMetadata,
     LayerwiseAgentMetadata,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.transport import SizedDict, zmq_ctx
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.transport import (
     group_concurrent_contiguous as group_contiguous_transfers,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.transport import zmq_ctx
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.protocol import (
+    ReceiveRequestId,
     ReqMeta,
     SendTask,
     TransferMeta,
@@ -51,6 +52,45 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.protocol i
 from vllm_ascend.utils import npu_stream_switch
 
 MooncakeAgentMetadata = LayerwiseAgentMetadata
+MAX_COMPLETED_GENERATION_IDS = 65536
+
+
+def _destination_layout(
+    block_ids: list[int], layer: LayerMetadata, tensor: int, planned_scale: int | None, size: int
+) -> tuple[list[int], int]:
+    """Return destination indices and byte stride for P-sized transfer units."""
+    stride = (layer.block_stride or layer.block_len)[tensor]
+    if planned_scale is None or planned_scale == layer.block_size_scale[tensor]:
+        return block_ids, stride
+
+    # Planning expands each logical D page into P-sized units. The D
+    # physical block can be larger, and padding belongs only between
+    # physical blocks. A virtual sub-block ID cannot index that stride.
+    physical_scale = layer.block_size_scale[tensor]
+    physical_size = layer.block_len[tensor]
+    if physical_size * physical_scale != size * planned_scale:
+        raise ValueError("Incompatible P and D layerwise KV page sizes")
+    if stride == physical_size:
+        return block_ids, size
+    if planned_scale % physical_scale:
+        raise ValueError("A layerwise transfer cannot span padded D kernel blocks")
+    units = planned_scale // physical_scale
+    offsets = [(block // units) * stride + (block % units) * size for block in block_ids]
+    return offsets, 1
+
+
+class _LayerwiseSendQueue(queue.Queue[SendTask]):
+    def __init__(self, maxsize: int, stopped: threading.Event):
+        super().__init__(maxsize)
+        self._stopped = stopped
+
+    def _put(self, item: SendTask) -> None:
+        # Queue calls this under its mutex, after waiting for space. A put
+        # either precedes the final drain or observes stop, even when that
+        # drain was what woke the blocked producer.
+        if self._stopped.is_set():
+            raise RuntimeError("Mooncake send thread stopped before all saves finished")
+        super()._put(item)
 
 
 class KVCacheSendingLayerThread(threading.Thread):
@@ -84,12 +124,6 @@ class KVCacheSendingLayerThread(threading.Thread):
         self.kv_cache_config = kv_cache_config
         self.kv_cache_specs = kv_cache_specs
         self.attn_resharding_group_idx = attn_resharding_group_idx
-        self.mamba_cache_mode = self.vllm_config.cache_config.mamba_cache_mode
-        self.num_speculative_tokens = (
-            self.vllm_config.speculative_config.num_speculative_tokens
-            if self.vllm_config.speculative_config is not None
-            else 0
-        )
         self.tp_size = tp_size
         self.tp_rank = tp_rank
         self.pd_head_ratio = pd_head_ratio
@@ -107,7 +141,8 @@ class KVCacheSendingLayerThread(threading.Thread):
                 send_queue_size = len(self.kv_cache_specs)
             else:
                 send_queue_size = 1
-        self.send_queue = queue.Queue[SendTask](maxsize=send_queue_size)
+        self._stop_event = threading.Event()
+        self.send_queue: queue.Queue[SendTask] = _LayerwiseSendQueue(send_queue_size, self._stop_event)
         self.failed_reqs: set[str] = set()
         self.k_buffer = k_buffer
         self.v_buffer = v_buffer
@@ -116,8 +151,6 @@ class KVCacheSendingLayerThread(threading.Thread):
         self.ready_event = ready_event
         self.callback_func = callback_func
         self.reuse_completion_callback = reuse_completion_callback
-        # Set by stop() to let the send loop exit; see run().
-        self._stop_event = threading.Event()
         # First fatal (unrecoverable) error raised by run(); read by the worker.
         self.fatal_error: BaseException | None = None
 
@@ -125,23 +158,32 @@ class KVCacheSendingLayerThread(threading.Thread):
         """Signal the send loop to exit; idempotent."""
         self._stop_event.set()
 
+    def raise_if_stopped(self) -> None:
+        """Reject waits or blocked publications when the sender cannot progress."""
+        if self.fatal_error is not None:
+            raise RuntimeError(f"Mooncake transfer thread failed: {self.fatal_error}") from self.fatal_error
+        if self._stop_event.is_set() or not self.is_alive():
+            raise RuntimeError("Mooncake send thread stopped before all saves finished")
+
     def run(self):
-        local_rank = get_world_group().local_rank
-        device = torch.device(f"npu:{local_rank}")
-        torch.npu.set_device(device)
-        self.ready_event.set()
         try:
+            local_rank = get_world_group().local_rank
+            device = torch.device(f"npu:{local_rank}")
+            torch.npu.set_device(device)
+            self.ready_event.set()
             while not self._stop_event.is_set():
                 try:
                     send_task = self.send_queue.get(timeout=THREAD_STOP_POLL_SECONDS)
                 except queue.Empty:
                     continue
                 self._handle_request(send_task)
-            self._drop_queued_send_tasks()
         except Exception as error:
             self.fatal_error = error
             logger.exception("Mooncake KVCacheSendingLayerThread terminated unexpectedly. error=%s. ", error)
             raise
+        finally:
+            self.stop()
+            self._drop_queued_send_tasks()
 
     def _drop_queued_send_tasks(self) -> int:
         """Drop send tasks left when the loop stops; shutdown is terminal.
@@ -156,6 +198,7 @@ class KVCacheSendingLayerThread(threading.Thread):
             except queue.Empty:
                 break
             dropped += 1
+            self.send_queue.task_done()
         if dropped:
             logger.warning(
                 "Dropping %d queued Mooncake layerwise send task(s) at shutdown; their completion is not reported. ",
@@ -163,7 +206,23 @@ class KVCacheSendingLayerThread(threading.Thread):
             )
         return dropped
 
-    def _handle_request(self, send_task: SendTask):
+    def retire_finished_requests(self, finished_req_ids: set[str]) -> None:
+        # These IDs belong to prior, drained steps. A cancelled partial
+        # prefill will never send a final chunk to clear its failure.
+        self.failed_reqs.difference_update(finished_req_ids)
+
+    def _handle_request(self, send_task: SendTask) -> None:
+        try:
+            self._transfer_and_notify(send_task)
+        except BaseException as error:
+            # The save barrier must see callback failures before task_done()
+            # wakes it, even when this was the last outstanding task.
+            self.fatal_error = error
+            raise
+        finally:
+            self.send_queue.task_done()
+
+    def _transfer_and_notify(self, send_task: SendTask) -> None:
         error: str | None = None
         try:
             error = self._transfer_kv_cache(send_task)
@@ -180,6 +239,7 @@ class KVCacheSendingLayerThread(threading.Thread):
             self.failed_reqs.update(send_task.failed_requests)
             if send_task.layer_idx == (self.total_layers - 1):
                 completion_requests = {
+                    **send_task.completion_only,
                     **send_task.send_request,
                     **send_task.failed_requests,
                 }
@@ -189,17 +249,17 @@ class KVCacheSendingLayerThread(threading.Thread):
                         if not req_meta.chunk_finish:
                             continue
                         transfer_succeeded = req_id not in self.failed_reqs
+                        completion_group_idx = getattr(req_meta, "completion_group_idx", None)
                         self.callback_func(
                             req_id,
                             req_meta,
-                            primary_group_idx,
+                            primary_group_idx if completion_group_idx is None else completion_group_idx,
                             trans_flag=transfer_succeeded,
                         )
                         if not transfer_succeeded:
                             self.failed_reqs.discard(req_id)
             if self.reuse_completion_callback is not None:
                 self.reuse_completion_callback(send_task.layer_idx, error)
-            self.send_queue.task_done()
 
     def get_transfer_meta(
         self,
@@ -209,185 +269,120 @@ class KVCacheSendingLayerThread(threading.Thread):
         layer_name: str,
         layer_group_idx: int,
     ):
+        planning_error = getattr(req_meta, "planning_error", None)
+        if planning_error is not None:
+            raise RuntimeError(planning_error)
+        spec = self.kv_cache_specs[layer_group_idx]
+        if isinstance(spec, MambaSpec):
+            return self._mamba_transfer_meta(req_meta, layer_name, layer_group_idx, spec)
+        return self._attention_transfer_meta(send_task, req_meta, layer_name, layer_group_idx)
+
+    def _mamba_transfer_meta(
+        self, req_meta: ReqMeta, layer_name: str, layer_group_idx: int, layer_kv_cache_spec: MambaSpec
+    ) -> tuple[list[int], list[int], list[int]]:
+        if req_meta.remote_layer_metadata is None or req_meta.remote_tp_size is None:
+            raise ValueError("Missing decoder metadata for Mamba transfer")
+        remote_layer_metadata = req_meta.remote_layer_metadata[layer_name]
+        local_layer_metadata = self.layer_metadata[layer_name]
+        local_strides = local_layer_metadata.block_stride or local_layer_metadata.block_len
+        remote_strides = remote_layer_metadata.block_stride or remote_layer_metadata.block_len
+        state_blocks = req_meta.mamba_state_blocks.get(layer_group_idx)
+        if state_blocks is None:
+            raise RuntimeError("Mooncake layerwise Mamba transfer is missing worker-planned state blocks")
+        local_state_block_id, remote_state_block_id = state_blocks
+        sources = [
+            base + local_state_block_id * stride
+            for base, stride in zip(local_layer_metadata.kv_caches_base_addr, local_strides, strict=True)
+        ]
+        destinations = [
+            base + remote_state_block_id * stride
+            for base, stride in zip(remote_layer_metadata.kv_caches_base_addr, remote_strides, strict=True)
+        ]
+        tp_ratio = self.tp_size // req_meta.remote_tp_size
+        if tp_ratio == 1:
+            return sources, destinations, local_layer_metadata.block_len.copy()
+
+        local_conv_addr, local_ssm_addr = sources
+        remote_conv_addr, remote_ssm_addr = destinations
         src_list: list[int] = []
         dst_list: list[int] = []
         length_list: list[int] = []
+        conv_shape, ssm_shape = layer_kv_cache_spec.shapes
+        conv_dtype, ssm_dtype = layer_kv_cache_spec.dtypes
+        rank = self.tp_rank % tp_ratio
+        dim_first = is_conv_state_dim_first()
+        width, state_len = conv_shape if dim_first else reversed(conv_shape)
+        for p_offset, d_offset, length in conv_state_slices(
+            self.vllm_config.model_config.hf_text_config,
+            producer_tp=self.tp_size,
+            tp_ratio=tp_ratio,
+            shard=rank,
+            state_len=state_len,
+            producer_width=width,
+            dim_first=dim_first,
+            item_size=get_dtype_size(conv_dtype),
+        ):
+            src_list.append(local_conv_addr + p_offset)
+            dst_list.append(remote_conv_addr + d_offset)
+            length_list.append(length)
+        src_list.append(local_ssm_addr)
+        dst_list.append(remote_ssm_addr + rank * math.prod(ssm_shape) * get_dtype_size(ssm_dtype))
+        length_list.append(local_layer_metadata.block_len[1])
+        return src_list, dst_list, length_list
 
-        layer_kv_cache_spec = self.kv_cache_specs[layer_group_idx]
-        remote_block_ids = req_meta.remote_block_ids[layer_group_idx]
-        remote_layer_metadata = req_meta.remote_layer_metadata[layer_name]
-        local_layer_metadata = self.layer_metadata[layer_name]
-        local_block_ids = req_meta.local_block_ids[layer_group_idx]
-        local_strides = local_layer_metadata.block_stride or local_layer_metadata.block_len
-        remote_strides = remote_layer_metadata.block_stride or remote_layer_metadata.block_len
+    def _attention_transfer_meta(
+        self, task: SendTask, req: ReqMeta, name: str, group: int
+    ) -> tuple[list[int], list[int], list[int]]:
+        local = self.layer_metadata[name]
+        if req.remote_layer_metadata is None:
+            raise ValueError("Missing decoder metadata for attention transfer")
+        remote = req.remote_layer_metadata[name]
+        src_ids = req.local_block_ids[group]
+        dst_ids = req.remote_block_ids[group]
+        src_bases = local.kv_caches_base_addr
+        src_strides = local.block_stride or local.block_len
+        lengths = local.block_len
+        # The staging buffers belong to the main layer. Indexers sharing
+        # this task still read directly from their own caches.
+        staged = name == task.layer_name and (task.k_cache is not None or task.k_quant_cache is not None)
+        reshard = staged and self.pd_head_ratio > 1
+        quantize = staged and task.k_quant_cache is not None and (self.enable_kv_quant or self.enable_c8_quant)
+        if reshard or quantize:
+            if len(lengths) != 2 or len(remote.kv_caches_base_addr) != 2:
+                raise ValueError("Layerwise staging requires one key and one value tensor")
+            if task.group_rearrange_block_ids is None:
+                raise ValueError("Missing block table for staged attention transfer")
+            positions = {block: index for index, block in enumerate(task.group_rearrange_block_ids[group])}
+            src_ids = [positions[block] for block in src_ids]
+            src_bases = [self.k_buffer.data_ptr(), self.v_buffer.data_ptr()]
+            if reshard and self.enable_c8_quant:
+                lengths = [size // 2 for size in lengths]
+            elif quantize and not reshard:
+                lengths = [lengths[0] // 2, lengths[1] if self.enable_kv_quant else lengths[1] // 2]
+            src_strides = lengths
 
-        if isinstance(layer_kv_cache_spec, MambaSpec):
-            # only support one block transfer for mamba
-            if self.mamba_cache_mode == "align":
-                local_transfer_idx = len(local_block_ids) - self.num_speculative_tokens - 1
-            else:
-                local_transfer_idx = 0
-            remote_transfer_idx = len(remote_block_ids) - self.num_speculative_tokens - 1
-            local_conv_addr, local_ssm_addr = local_layer_metadata.kv_caches_base_addr
-            remote_conv_addr, remote_ssm_addr = remote_layer_metadata.kv_caches_base_addr
-            local_conv_len, local_ssm_len = local_layer_metadata.block_len
-            tp_ratio = self.tp_size // req_meta.remote_tp_size
-            if tp_ratio == 1:
-                src_list.extend(
-                    [
-                        local_conv_addr + local_block_ids[local_transfer_idx] * local_conv_len,
-                        local_ssm_addr + local_block_ids[local_transfer_idx] * local_ssm_len,
-                    ]
-                )
-                dst_list.extend(
-                    [
-                        remote_conv_addr + remote_block_ids[remote_transfer_idx] * local_conv_len,
-                        remote_ssm_addr + remote_block_ids[remote_transfer_idx] * local_ssm_len,
-                    ]
-                )
-                length_list.extend([local_conv_len, local_ssm_len])
-            else:
-                conv_shape, ssm_shape = layer_kv_cache_spec.shapes
-                conv_dtype, ssm_dtype = layer_kv_cache_spec.dtypes
-                remote_conv_len, remote_ssm_len = remote_layer_metadata.block_len
-                # conv
-                linear_key_head_dim = self.vllm_config.model_config.hf_text_config.linear_key_head_dim
-                linear_num_key_heads = self.vllm_config.model_config.hf_text_config.linear_num_key_heads
-                linear_value_head_dim = self.vllm_config.model_config.hf_text_config.linear_value_head_dim
-                linear_num_value_heads = self.vllm_config.model_config.hf_text_config.linear_num_value_heads
-                local_num_key_heads = linear_num_key_heads // self.tp_size
-                local_num_value_heads = linear_num_value_heads // self.tp_size
-                local_conv_offsets = [
-                    0,
-                    local_num_key_heads * linear_key_head_dim,
-                    local_num_key_heads * 2 * linear_key_head_dim,
-                ]
-                local_conv_sizes = [
-                    local_num_key_heads * linear_key_head_dim,
-                    local_num_key_heads * linear_key_head_dim,
-                    local_num_value_heads * linear_value_head_dim,
-                ]
-                for i in range(conv_shape[0]):
-                    for local_conv_offset, local_conv_size in zip(local_conv_offsets, local_conv_sizes):
-                        local_addr_offset = (i * conv_shape[1] + local_conv_offset) * get_dtype_size(conv_dtype)
-                        remote_addr_offset = (
-                            (i * conv_shape[1] + local_conv_offset) * tp_ratio
-                            + (self.tp_rank % tp_ratio) * local_conv_size
-                        ) * get_dtype_size(conv_dtype)
-                        src_list.append(
-                            local_conv_addr + local_block_ids[local_transfer_idx] * local_conv_len + local_addr_offset
-                        )
-                        dst_list.append(
-                            remote_conv_addr
-                            + remote_block_ids[remote_transfer_idx] * remote_conv_len
-                            + remote_addr_offset
-                        )
-                        length_list.append(local_conv_size * get_dtype_size(conv_dtype))
-                # ssm
-                remote_addr_offset = (self.tp_rank % tp_ratio) * math.prod(ssm_shape) * get_dtype_size(ssm_dtype)
-                src_list.append(local_ssm_addr + local_block_ids[local_transfer_idx] * local_ssm_len)
-                dst_list.append(
-                    remote_ssm_addr + remote_block_ids[remote_transfer_idx] * remote_ssm_len + remote_addr_offset
-                )
-                length_list.append(local_ssm_len)
-        else:
-            use_staging_buffer = layer_name == send_task.layer_name and (
-                send_task.k_cache is not None or send_task.k_quant_cache is not None
+        sources, destinations, sizes = [], [], []
+        scale = req.remote_block_id_scale[group] if req.remote_block_id_scale else None
+        for k, (src_base, dst_base) in enumerate(zip(src_bases, remote.kv_caches_base_addr, strict=True)):
+            size = lengths[k]
+            targets, dst_stride = _destination_layout(
+                dst_ids, remote, k, scale, size * self.pd_head_ratio if reshard else size
             )
-            if self.pd_head_ratio == 1 or not use_staging_buffer:
-                layer_local_kv_base_addr = local_layer_metadata.kv_caches_base_addr
-                layer_remote_kv_base_addr = remote_layer_metadata.kv_caches_base_addr
-                block_lens = local_layer_metadata.block_len
-                # kv cache quantization scenario
-                if (
-                    use_staging_buffer
-                    and (self.enable_kv_quant or self.enable_c8_quant)
-                    and send_task.k_quant_cache is not None
-                ):
-                    assert len(block_lens) == 2, "Quantization block length must be 2!"
-                    if self.enable_kv_quant:
-                        quant_block_lens = [block_lens[0] // 2, block_lens[1]]
-                    else:
-                        quant_block_lens = [block_lens[0] // 2, block_lens[1] // 2]
-                    layer_local_quant_kv_addr = [self.k_buffer.data_ptr(), self.v_buffer.data_ptr()]
-                    rearrange_block_ids = send_task.group_rearrange_block_ids[layer_group_idx]
-                    # eg:[5,6,7,9] -> {5:0, 6:1, 7:2, 9:3}
-                    rearrange_block_dict = {
-                        value: index
-                        for index, value in enumerate(rearrange_block_ids)  # type:ignore
-                    }
-                    for k, (block_len, src_layer_base_addr, dst_layer_base_addr) in enumerate(
-                        zip(quant_block_lens, layer_local_quant_kv_addr, layer_remote_kv_base_addr)
-                    ):
-                        staging_blocks = [rearrange_block_dict[block] for block in local_block_ids]
-                        grouped_local_block_ids, grouped_remote_block_ids = group_contiguous_transfers(
-                            staging_blocks,
-                            remote_block_ids,
-                            src_block_stride=block_len,
-                            dst_block_stride=remote_strides[k],
-                            block_len=block_len,
-                        )
-                        for group_remote_block_id, group_local_block_id in zip(
-                            grouped_remote_block_ids, grouped_local_block_ids
-                        ):
-                            src = src_layer_base_addr + group_local_block_id[0] * block_len
-                            dst = dst_layer_base_addr + group_remote_block_id[0] * remote_strides[k]
-                            length = len(group_local_block_id) * block_len
-                            src_list.append(src)
-                            dst_list.append(dst)
-                            length_list.append(length)
-                else:
-                    for k, (src_layer_base_addr, dst_layer_base_addr) in enumerate(
-                        zip(layer_local_kv_base_addr, layer_remote_kv_base_addr)
-                    ):
-                        block_len = block_lens[k]
-                        grouped_local_block_ids, grouped_remote_block_ids = group_contiguous_transfers(
-                            local_block_ids,
-                            remote_block_ids,
-                            src_block_stride=local_strides[k],
-                            dst_block_stride=remote_strides[k],
-                            block_len=block_len,
-                        )
-                        for group_remote_block_id, group_local_block_id in zip(
-                            grouped_remote_block_ids, grouped_local_block_ids
-                        ):
-                            src = src_layer_base_addr + group_local_block_id[0] * local_strides[k]
-                            dst = dst_layer_base_addr + group_remote_block_id[0] * remote_strides[k]
-                            length = len(group_local_block_id) * block_len
-                            src_list.append(src)
-                            dst_list.append(dst)
-                            length_list.append(length)
-            else:
-                rearrange_block_ids = send_task.group_rearrange_block_ids[layer_group_idx]
-                rearrange_block_dict = {
-                    value: index
-                    for index, value in enumerate(rearrange_block_ids)  # type:ignore
-                }
-                layer_local_kv_base_addr = [self.k_buffer.data_ptr(), self.v_buffer.data_ptr()]
-                layer_remote_kv_base_addr = remote_layer_metadata.kv_caches_base_addr
-                block_lens = local_layer_metadata.block_len
-                assert len(layer_remote_kv_base_addr) == 2, (
-                    "Layer kv_cache resharding only supports two kv cache tensors."
-                )
-                src_list, dst_list, length_list = [], [], []
-                for k, (src_layer_base_addr, dst_layer_base_addr) in enumerate(
-                    zip(layer_local_kv_base_addr, layer_remote_kv_base_addr)
-                ):
-                    block_len = block_lens[k]
-                    if self.enable_c8_quant:
-                        block_len = block_len // 2
-                    remote_block_stride = remote_strides[k]
-                    for remote_block_id, local_block_id in zip(remote_block_ids, local_block_ids):
-                        src = src_layer_base_addr + rearrange_block_dict[local_block_id] * block_len
-                        dst = (
-                            dst_layer_base_addr
-                            + remote_block_id * remote_block_stride
-                            + block_len * ((self.tp_rank // self.num_head_replica) % self.pd_head_ratio)
-                        )
-                        src_list.append(src)
-                        dst_list.append(dst)
-                        length_list.append(block_len)
-        return (src_list, dst_list, length_list)
+            if reshard:
+                offset = size * ((self.tp_rank // self.num_head_replica) % self.pd_head_ratio)
+                for src, dst in zip(src_ids, targets, strict=True):
+                    sources.append(src_base + src * src_strides[k])
+                    destinations.append(dst_base + dst * dst_stride + offset)
+                    sizes.append(size)
+                continue
+            local_groups, remote_groups = group_contiguous_transfers(
+                src_ids, targets, src_block_stride=src_strides[k], dst_block_stride=dst_stride, block_len=size
+            )
+            for src_group, dst_group in zip(local_groups, remote_groups, strict=True):
+                sources.append(src_base + src_group[0] * src_strides[k])
+                destinations.append(dst_base + dst_group[0] * dst_stride)
+                sizes.append(len(src_group) * size)
+        return sources, destinations, sizes
 
     def _transfer_kv_cache(self, send_task: SendTask) -> str | None:
         key = send_task.k_cache
@@ -488,9 +483,12 @@ class KVCacheRecvingLayerThread(threading.Thread):
         self.side_channel_host = get_ip()
         self.side_channel_port = side_channel_port
         self.lock = threading.Lock()
-        self.done_requests = set[str]()
-        self.failed_requests = set[str]()
-        self.task_tracker = dict[str, int]()
+        self.done_requests: set[ReceiveRequestId] = set()
+        self.failed_requests: set[ReceiveRequestId] = set()
+        self.task_tracker: dict[ReceiveRequestId, set[str]] = {}
+        self._expected_transfer_counts: dict[ReceiveRequestId, int | None] = {}
+        self._pending_failed_requests: set[ReceiveRequestId] = set()
+        self._completed_generation_ids = SizedDict(max_size=MAX_COMPLETED_GENERATION_IDS)
         self.ready_event = ready_event
         self.metadata = metadata
         # Set by stop() to let the recv loop exit; see run().
@@ -498,7 +496,7 @@ class KVCacheRecvingLayerThread(threading.Thread):
         # First fatal (unrecoverable) error raised by run(); read by the worker.
         self.fatal_error: BaseException | None = None
 
-    def get_and_clear_done_requests(self) -> set[str]:
+    def get_and_clear_done_requests(self) -> set[ReceiveRequestId]:
         """
         Get and clear the requests that have been completed.
         Returns:
@@ -509,7 +507,7 @@ class KVCacheRecvingLayerThread(threading.Thread):
             self.done_requests = set()
         return finished_requests
 
-    def get_and_clear_failed_requests(self) -> set[str]:
+    def get_and_clear_failed_requests(self) -> set[ReceiveRequestId]:
         """
         Get and clear the requests that have failed.
         Returns:
@@ -520,35 +518,65 @@ class KVCacheRecvingLayerThread(threading.Thread):
             self.failed_requests = set()
         return failed_requests
 
-    def update_failed_task(self, req_id: str) -> None:
-        """
-        Handle a failed task by adding it to the failed_requests set and removing it from the task tracker.
-        Args:
-            req_id: The ID of the request that has failed.
-        """
+    def get_and_clear_transfer_results(self) -> tuple[set[ReceiveRequestId], set[ReceiveRequestId]]:
+        """Atomically consume completed receives and their failure status."""
         with self.lock:
-            if req_id not in self.task_tracker:
-                self.task_tracker[req_id] = set()
-            self.task_tracker.pop(req_id, None)
-            self.failed_requests.add(req_id)
+            done, failed = self.done_requests, self.failed_requests
+            self.done_requests = set()
+            self.failed_requests = set()
+        return done, failed
 
-    def update_done_task(self, req_id, trans_count, side_channel_path):
-        """
-        Handle a completed task by adding it to the done_requests set and removing it from the task tracker.
-        Args:
-            req_id: The ID of the request that has completed.
-        """
+    def update_failed_task(self, req_id: ReceiveRequestId, trans_count: int, side_channel_path: str) -> None:
+        """Record a failed sender, but wait until every sender has stopped writing."""
+        self._update_terminal_task(req_id, trans_count, side_channel_path, failed=True)
+
+    def update_done_task(self, req_id: ReceiveRequestId, trans_count: int, side_channel_path: str) -> None:
+        self._update_terminal_task(req_id, trans_count, side_channel_path, failed=False)
+
+    def _update_terminal_task(
+        self, req_id: ReceiveRequestId, trans_count: int, side_channel_path: str, *, failed: bool
+    ) -> None:
         with self.lock:
-            if req_id not in self.task_tracker:
-                self.task_tracker[req_id] = set()
-            self.task_tracker[req_id].add(side_channel_path)
-            if len(self.task_tracker[req_id]) == trans_count:
+            # A single sender may lose its ACK and retry after the worker
+            # consumed the result. Reject that retry before it creates a new
+            # partial quorum. Legacy external IDs can be reused immediately.
+            generation = req_id[1] if isinstance(req_id, tuple) else None
+            if req_id in self.done_requests or generation in self._completed_generation_ids:
+                return
+            expected = self._expected_transfer_counts.setdefault(req_id, trans_count)
+            if expected != trans_count or not isinstance(trans_count, int) or trans_count <= 0:
+                # Never let a smaller count release blocks after a conflicting
+                # notification. Keep the request parked, including on retries.
+                self._expected_transfer_counts[req_id] = None
+                raise ValueError(f"Inconsistent sender count for request {req_id}: {expected} vs {trans_count}")
+            if not isinstance(side_channel_path, str) or not side_channel_path:
+                raise ValueError(f"Missing sender identity for request {req_id}")
+            if failed:
+                self._pending_failed_requests.add(req_id)
+            senders = self.task_tracker.setdefault(req_id, set())
+            senders.add(side_channel_path)
+            if len(senders) == expected:
                 self.task_tracker.pop(req_id)
+                self._expected_transfer_counts.pop(req_id)
                 self.done_requests.add(req_id)
+                if generation is not None:
+                    self._completed_generation_ids[generation] = None
+                if req_id in self._pending_failed_requests:
+                    self._pending_failed_requests.remove(req_id)
+                    self.failed_requests.add(req_id)
 
     def stop(self) -> None:
         """Signal the recv loop to exit; idempotent."""
         self._stop_event.set()
+
+    @staticmethod
+    def _notification_request_id(msg: tuple) -> ReceiveRequestId:
+        if len(msg) <= 4:
+            return msg[1]
+        generation_id = msg[4]
+        if not isinstance(generation_id, str) or not generation_id:
+            raise ValueError("Invalid decoder request generation in layerwise notification")
+        return msg[1], generation_id
 
     def run(self):
         """Run the thread to handle KV cache transfer requests."""
@@ -596,15 +624,15 @@ class KVCacheRecvingLayerThread(threading.Thread):
                             response = (identity, b"", encoded_data)
                         elif msg[0] == DONE_SENDING_MSG:
                             logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
-                            request_id = msg[1]
+                            request_id = self._notification_request_id(msg)
                             trans_count = msg[2]
                             side_channel_path = msg[3]
                             self.update_done_task(request_id, trans_count, side_channel_path)
                             response = (identity, b"", b"ACK")
                         elif msg[0] == FAILED_SENDING_MSG:
-                            request_id = msg[1]
+                            request_id = self._notification_request_id(msg)
                             logger.error("Got FAILED_SENDING_MSG for request. request_id=%s. ", msg[1])
-                            self.update_failed_task(request_id)
+                            self.update_failed_task(request_id, msg[2], msg[3])
                             response = (identity, b"", b"ACK")
                         else:
                             logger.error(
@@ -641,43 +669,16 @@ class KVCacheRecvingLayerThread(threading.Thread):
             logger.exception("Mooncake KVCacheRecvingLayerThread terminated unexpectedly. error=%s. ", error)
 
 
-def group_contiguous_ids(
-    src: list[int], dst: list[int] | None = None
-) -> tuple[list[npt.NDArray[np.int64]], list[npt.NDArray[np.int64]]]:
-    """Vectorised NumPy implementation."""
-    if dst is None:
-        dst = []
-    if not dst:
-        src_only_indices: npt.NDArray[np.int64] = np.array(src, dtype=np.int64)
-
-        if src_only_indices.size == 0:
-            return [], []
-
-        brk = np.where(np.diff(src_only_indices) != 1)[0] + 1
-        src_groups = np.split(src_only_indices, brk)
-        src_groups = [g.tolist() for g in src_groups]
-
-        return src_groups, []
-
-    else:
-        src_indices: npt.NDArray[np.int64] = np.array(src, dtype=np.int64)
-        dst_indices: npt.NDArray[np.int64] = np.array(dst, dtype=np.int64)
-
-        if src_indices.size == 0:
-            return [], []
-
-        brk = np.where((np.diff(src_indices) != 1) | (np.diff(dst_indices) != 1))[0] + 1
-        src_groups = np.split(src_indices, brk)
-        dst_groups = np.split(dst_indices, brk)
-
-        src_groups = [g.tolist() for g in src_groups]
-        dst_groups = [g.tolist() for g in dst_groups]
-
-        return src_groups, dst_groups
+def group_contiguous_ids(src: list[int], dst: list[int] | None = None) -> tuple[list[list[int]], list[list[int]]]:
+    """Group adjacent IDs, splitting on either side when destinations are available."""
+    if dst:
+        return group_contiguous_transfers(src, dst)
+    src_indices = np.array(src, dtype=np.int64)
+    if not src_indices.size:
+        return [], []
+    breaks = np.flatnonzero(np.diff(src_indices) != 1) + 1
+    return [group.tolist() for group in np.split(src_indices, breaks)], []
 
 
-# Back-compat alias for the historical name. This layerwise helper is not the
-# same as ``mooncake_v1.common.transport.group_concurrent_contiguous``: it takes
-# an optional destination list, groups on id adjacency only (no block stride or
-# block_len), and returns plain lists, so it is deliberately kept local.
+# The historical layerwise name also accepts source IDs alone.
 group_concurrent_contiguous = group_contiguous_ids

@@ -50,6 +50,9 @@ class GroupPull:
     num_group_pulls: int
     prefill_pp_rank: int = 0
     is_group_transfer_end: bool = False
+    # Worker-planned logical state slots; full block lists remain in the request.
+    local_state_block_id: int | None = None
+    remote_state_block_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +81,7 @@ class TransferRequest:
     local_block_ids_replicate_k: BlockIds | None = None
     remote_block_ids_replicate_k: BlockIds | None = None
     awaiting_kvs: bool = True
+    planning_error: str | None = None
 
     @classmethod
     def from_legacy_kwargs(cls, **kwargs: Any) -> "TransferRequest":
@@ -94,7 +98,7 @@ class TransferRequest:
         remote_port_send_num = self.remote_port_send_num
         if remote_port_send_num is None:
             remote_port_send_num = {}
-        return {
+        payload = {
             "request_id": self.request_id,
             "local_block_ids": self.local_block_ids,
             "remote_block_ids": self.remote_block_ids,
@@ -112,12 +116,18 @@ class TransferRequest:
             "remote_block_size": self.remote_block_size,
             "awaiting_kvs": self.awaiting_kvs,
         }
+        # Keep successful legacy/D2RH payloads unchanged. A rejected local
+        # plan still needs the receive queue's failure and completion cleanup.
+        if self.planning_error is not None:
+            payload["planning_error"] = self.planning_error
+        return payload
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.requests: dict[str, ReqMeta] = {}
         self.requests_to_send: dict[str, float] = {}
+        self.discarded_sends: set[str] = set()
         self.reqs_in_batch: set[str] = set()
 
     def add_new_req(

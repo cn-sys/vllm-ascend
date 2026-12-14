@@ -1,4 +1,3 @@
-# mypy: ignore-errors
 # SPDX-License-Identifier: Apache-2.0
 """Layerwise mooncake V1 worker.
 
@@ -11,18 +10,17 @@ import math
 import os
 import threading
 import time
-from collections import (
-    defaultdict,
-    deque,
-)
+from collections import defaultdict, deque
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import msgspec
 import torch
 import zmq
-from mooncake.engine import TransferEngine
+from mooncake.engine import TransferEngine  # type: ignore[import-untyped]
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
@@ -50,6 +48,8 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.base.worker import (
     MooncakeConnectorWorkerBase,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.block_selection import select_mamba_state_blocks
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.constants import THREAD_STOP_POLL_SECONDS
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.endpoints import (
     layerwise_handshake_port,
     layerwise_worker_base_port,
@@ -66,6 +66,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.transport imp
     SizedDict,
     ensure_zmq_recv_with_poller,
     ensure_zmq_send,
+    string_to_int64_hash,
     zmq_ctx,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.protocol import (
@@ -104,25 +105,34 @@ from vllm_ascend.utils import (
 MooncakeAgentMetadata = LayerwiseAgentMetadata
 
 LAYERWISE_REUSE_WAIT_LOG_INTERVAL_SECONDS = 10.0
+# A result can arrive before the worker sees its scheduler metadata. Never
+# expire that result silently: reaching this bound must fail the engine.
+MAX_PENDING_GENERATION_RESULTS = 65536
 
 
 class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
     _thread_label = "Layerwise"
+    _active_handshakes: int = 0
     _shutdown_log_name = "MooncakeLayerwiseConnectorWorker"
     _ready_thread_failed_message = "KV Cache layer thread failed to start."
     _ready_timeout_message = "Timeout waiting for KV Cache layer thread to be ready."
 
     def _transfer_threads(self):
-        return (self.kv_recv_layer_thread, self.kv_send_layer_thread)
+        return (getattr(self, "kv_recv_layer_thread", None), getattr(self, "kv_send_layer_thread", None))
 
     def _rollback_registration(self) -> None:
         self._rollback_registered_memory()
 
-    def _close_shutdown_resources(self) -> None:
+    def _close_shutdown_resources(self) -> bool:
+        # The last foreground handshake resumes cleanup after its I/O ends.
+        if self._active_handshakes:
+            return False
         try:
             self._close_remote_sockets()
         except Exception as error:
             logger.warning("Failed to close layerwise remote sockets. error=%s. ", error)
+            return False
+        return True
 
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, engine_id: str):
         os.environ["ASCEND_TRANSFER_TIMEOUT"] = str(get_transfer_timeout_value())
@@ -176,7 +186,6 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
         self.kv_recv_layer_thread: KVCacheRecvingLayerThread | None = None
         self.kv_send_layer_thread: KVCacheSendingLayerThread | None = None
         # Idempotent shutdown state; see shutdown().
-        self._shutdown_complete = False
         self._shutdown_lock = threading.Lock()
         # Native registrations owned by this startup; rolled back on failure.
         # See _rollback_registered_memory().
@@ -188,6 +197,8 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
         self._pending_reuse_layers: set[int] = set()
         self._cache_write_events: list[torch.npu.Event | None] = [None] * self.total_layers
         self._layerwise_step_plan: LayerwiseTransferPlan | None = None
+        self._layerwise_step_controller: LayerwiseStepController | None = None
+        self._layerwise_step_metadata: MooncakeLayerwiseConnectorMetadata | None = None
 
         self.block_size: list[int] = [spec.block_size for spec in self.kv_cache_specs]
         self.kernel_block_size_scale: list[int] = [1 for _ in range(self.num_kv_cache_groups)]
@@ -207,19 +218,14 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
         if self.pd_head_ratio > 1 or self.enable_kv_quant or self.enable_c8_quant:
             self.resharding_stream = torch.npu.Stream()
 
-        self.remote_poller = zmq.Poller()  # type: ignore
         self.decoder = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
         self.encoder = msgspec.msgpack.Encoder()
 
-        self.index_to_name = defaultdict(list)
-        self.remote_layer_metadata: dict[str, dict[int, dict[str, LayerMetadata]]] = SizedDict()
-        self.remote_te_port: dict[str, dict[int, int]] = SizedDict()
+        self.index_to_name: defaultdict[int, list[str]] = defaultdict(list)
+        self.remote_layer_metadata: dict[str | None, dict[int, dict[str, LayerMetadata]]] = SizedDict()
+        self.remote_te_port: dict[str | None, dict[int, int]] = SizedDict()
         self.remote_sockets_lock = threading.Lock()
-        self.remote_sockets: dict[  # type: ignore
-            str, deque[zmq.Socket]
-        ] = defaultdict(  # type: ignore
-            deque
-        )
+        self.remote_sockets: dict[str, deque[zmq.Socket]] = defaultdict(deque)  # type: ignore
         # ZMQ contexts created by _get_remote_socket(); see _close_remote_sockets().
         self.remote_socket_contexts: dict[Any, Any] = {}
         self.remote_poller = zmq.Poller()  # type: ignore
@@ -227,8 +233,12 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
         self.k_buffer: torch.Tensor | None = None
         self.v_buffer: torch.Tensor | None = None
         self.virtual_request: set[str] = set()
+        # Only the legacy get_finished() API reports single-group block errors.
+        # The V1 facade uses request-level failures from get_transfer_results().
         self._invalid_block_ids: set[int] = set()
         self._recving_metadata: dict[str, ReqMeta] = {}
+        self._pending_generation_results: dict[str, bool] = {}
+        self._metaserver_no_dispatch_failures: set[str] = set()
 
     def _rollback_registered_memory(self) -> None:
         """Release the native memory registrations made by this startup.
@@ -275,6 +285,7 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
         controller.init_reuse_state()
         self.layer_storage_slots = controller.layer_storage_slots
         self.storage_send_done_events = controller.storage_send_done_events
+        self._layerwise_step_controller = None
 
     def _mark_layer_reuse_pending(self, layer_idx: int) -> None:
         if layer_idx not in self.layer_storage_slots:
@@ -304,7 +315,7 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
         for slot_id in self.layer_storage_slots[layer_idx]:
             event = self.storage_send_done_events[slot_id]
             while not event.wait(timeout=LAYERWISE_REUSE_WAIT_LOG_INTERVAL_SECONDS):
-                if not send_thread.is_alive():
+                if self._shutdown_started or not send_thread.is_alive():
                     raise RuntimeError("Mooncake send thread stopped while waiting for layerwise buffer reuse")
                 logger.info("Waiting for Mooncake transfer to release physical KV slot %d", slot_id)
             error = self._storage_send_errors.get(slot_id)
@@ -316,7 +327,6 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
         first_k_cache = first_kv_cache_tuple[0]
         first_v_cache = first_kv_cache_tuple[1]
         if self.pd_head_ratio > 1 or self.enable_kv_quant or self.enable_c8_quant:
-            # regesit kv buffer
             if self.enable_kv_quant:
                 k_dtype = torch.int8
                 v_dtype = first_v_cache.dtype
@@ -335,6 +345,7 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
                 -1, first_v_cache.shape[-1]
             )
         for tensor in (self.k_buffer, self.v_buffer):
+            assert tensor is not None
             assert tensor.data_ptr() % alignment == 0, "The address of the registered kv cache should be aligned to 2M"
             ret_value = self.engine.register_memory(tensor.data_ptr(), tensor.numel() * tensor.element_size())
             logger.info("Register memory buffer for transfer, buffer size:%s", tensor.numel() * tensor.element_size())
@@ -344,8 +355,7 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
             # if a later step fails.
             self._registered_engine_buffers.append(tensor.data_ptr())
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
-        """Register the KV Cache data."""
+    def _register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         layer2group_ids: dict[str, int] = {}
         kv_cache_groups = self.kv_cache_config.kv_cache_groups
         for i, kv_cache_group_spec in enumerate(kv_cache_groups):
@@ -369,8 +379,6 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
                 self.use_attn_mamba_hybrid = True
                 break
 
-        ptrs = []
-        lengths = []
         kv_buffer = None
         group_block_size_scales: dict[int, int] = {}
         for layer_name, kv_cache_tuple in kv_caches.items():
@@ -435,26 +443,21 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
                 single_layer_meta.block_stride.append(single_kv_cache.stride(0) * single_kv_cache.element_size())
                 single_layer_meta.block_size_scale.append(block_size_scale)
                 self.kernel_block_size_scale[layer2group_ids[layer_name]] = block_size_scale
-                if single_kv_cache.data_ptr() not in ptrs and not self.use_attn_mamba_hybrid:
-                    ptrs.append(single_kv_cache.data_ptr())
-                    lengths.append(
-                        num_blocks * single_kv_cache.element_size() * math.prod(block_shape) * block_size_scale
-                    )
                 logger.info("layer: %s, num_blocks: %s, block_shape: %s", layer_name, num_blocks, block_shape)
             self.layer_metadata[layer_name] = single_layer_meta
 
         if self.use_attn_mamba_hybrid:
+            ptrs = []
+            lengths = []
             for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
                 tensor_addrs = []
                 for layer_name in get_kv_cache_tensor_layers(kv_cache_tensor):
                     tensor_addrs.extend(self.layer_metadata[layer_name].kv_caches_base_addr)
                     if "mtp" in layer_name:
                         tensor_addrs.append(min(tensor_addrs) - conv_total_padding_size)
-                assert min(set(tensor_addrs)) % (2 * 1024 * 1024) == 0, "Tensor start addr is not align with 2M."
-                ptrs.append(min(set(tensor_addrs)))
+                assert min(tensor_addrs) % (2 * 1024 * 1024) == 0, "Tensor start addr is not align with 2M."
+                ptrs.append(min(tensor_addrs))
                 lengths.append(kv_cache_tensor.size)
-
-        if self.use_attn_mamba_hybrid:
             register_regions = RegisterRegions(ptrs=ptrs, lengths=lengths)
         else:
             # For normal attention / sparse-c8 KV cache, register merged memory
@@ -462,125 +465,196 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
             register_regions = collect_storage_merged_register_regions(kv_caches)
 
         validate_register_region_count(register_regions)
-        # register_buffer returns False when the process-wide transfer
-        # engine is already registered; claiming only what this call
-        # registered keeps a rollback from unregistering memory owned elsewhere.
-        try:
-            self._claim_kv_buffer_registration(register_regions)
-            if kv_buffer is not None:
-                self.create_kv_buffer(kv_buffer)
+        self._claim_kv_buffer_registration(register_regions)
+        if kv_buffer is not None:
+            self.create_kv_buffer(kv_buffer)
 
-            model_type = self.vllm_config.model_config.hf_text_config.model_type
-            num_attn_module = 2 if model_type in ("longcat_flash", "longcat_flash_ngram") else 1
-            mtp_layer_name = ""
-            for layer_name in kv_caches:
-                if "mtp" in layer_name:
-                    mtp_layer_name = layer_name
-                    continue
-                layer_idx = extract_layer_index(layer_name, num_attn_module)
-                self.index_to_name[layer_idx].append(layer_name)
-            for layer_names in self.index_to_name.values():
-                layer_names.sort(key=lambda name: "indexer" in name.lower())
-                primary_group_idx = self.layer_metadata[layer_names[0]].tensor_group_idx[0]
-                assert all(
-                    self.layer_metadata[name].tensor_group_idx[0] == primary_group_idx for name in layer_names
-                ), f"Mooncake layerwise merged components must share one KV cache group. layer_names={layer_names}"
-            if mtp_layer_name != "":
-                self.index_to_name[max(self.index_to_name.keys()) + 1].append(mtp_layer_name)
-            if self.index_to_name:
-                self.total_layers = max(self.total_layers, max(self.index_to_name) + 1)
-
-            self._init_layerwise_reuse_state()
-
-            # After KV Caches registered, start the sending or receiving thread.
-            metadata = MooncakeAgentMetadata(
-                te_rpc_port=self.te_rpc_port,
-                layer_metadata=self.layer_metadata,
+        model_type = self.vllm_config.model_config.hf_text_config.model_type
+        num_attn_module = 2 if model_type in ("longcat_flash", "longcat_flash_ngram") else 1
+        mtp_layer_name = ""
+        for layer_name in kv_caches:
+            if "mtp" in layer_name:
+                mtp_layer_name = layer_name
+                continue
+            layer_idx = extract_layer_index(layer_name, num_attn_module)
+            self.index_to_name[layer_idx].append(layer_name)
+        for layer_names in self.index_to_name.values():
+            layer_names.sort(key=lambda name: "indexer" in name.lower())
+            primary_group_idx = self.layer_metadata[layer_names[0]].tensor_group_idx[0]
+            assert all(self.layer_metadata[name].tensor_group_idx[0] == primary_group_idx for name in layer_names), (
+                f"Mooncake layerwise merged components must share one KV cache group. layer_names={layer_names}"
             )
-            if self.vllm_config.kv_transfer_config.is_kv_producer:
-                ready_event = threading.Event()
-                self.kv_send_layer_thread = KVCacheSendingLayerThread(
-                    engine=self.engine,
-                    vllm_config=self.vllm_config,
-                    kv_cache_config=self.kv_cache_config,
-                    kv_cache_specs=self.kv_cache_specs,
-                    attn_resharding_group_idx=self.attn_resharding_group_idx,
-                    total_layers=self.total_layers,
-                    ready_event=ready_event,
-                    tp_size=self.tp_size,
-                    tp_rank=self.tp_rank,
-                    pd_head_ratio=self.pd_head_ratio,
-                    num_head_replica=self.num_head_replica,
-                    layer_metadata=self.layer_metadata,
-                    use_mla=self.use_mla,
-                    use_attn_mamba_hybrid=self.use_attn_mamba_hybrid,
-                    k_buffer=self.k_buffer,
-                    v_buffer=self.v_buffer,
-                    enable_kv_quant=self.enable_kv_quant,
-                    enable_c8_quant=self.enable_c8_quant,
-                    resharding_stream=self.resharding_stream,
-                    callback_func=self.send_done_send_signal,
-                    reuse_completion_callback=self._complete_layer_reuse,
-                )
-                self.kv_send_layer_thread.start()
-                self._wait_until_ready(self.kv_send_layer_thread, ready_event)
+        if mtp_layer_name != "":
+            self.index_to_name[max(self.index_to_name.keys()) + 1].append(mtp_layer_name)
+        if self.index_to_name:
+            self.total_layers = max(self.total_layers, max(self.index_to_name) + 1)
 
-            if self.vllm_config.kv_transfer_config.is_kv_consumer:
-                ready_event = threading.Event()
-                self.kv_recv_layer_thread = KVCacheRecvingLayerThread(
-                    self.tp_rank,
-                    self.side_channel_port,
-                    self.tp_size,
-                    self.pd_head_ratio,
-                    self.engine_id,
-                    metadata,
-                    ready_event,
-                )
-                self.kv_recv_layer_thread.start()
-                self._wait_until_ready(self.kv_recv_layer_thread, ready_event)
-        except Exception:
-            # Stop the layer threads first: rollback unregisters native memory,
-            # which disconnects peers and must not race a live transfer thread.
-            self.shutdown()
-            self._rollback_registered_memory()
-            raise
+        self._init_layerwise_reuse_state()
 
-    def get_finished(self) -> tuple[set[str], set[str]]:
-        done_recving = (
-            self.kv_recv_layer_thread.get_and_clear_done_requests(  # type: ignore[union-attr]
+        # After KV Caches registered, start the sending or receiving thread.
+        metadata = MooncakeAgentMetadata(
+            te_rpc_port=self.te_rpc_port,
+            layer_metadata=self.layer_metadata,
+        )
+        if self.vllm_config.kv_transfer_config.is_kv_producer:
+            ready_event = threading.Event()
+            self.kv_send_layer_thread = KVCacheSendingLayerThread(
+                engine=self.engine,
+                vllm_config=self.vllm_config,
+                kv_cache_config=self.kv_cache_config,
+                kv_cache_specs=self.kv_cache_specs,
+                attn_resharding_group_idx=self.attn_resharding_group_idx,
+                total_layers=self.total_layers,
+                ready_event=ready_event,
+                tp_size=self.tp_size,
+                tp_rank=self.tp_rank,
+                pd_head_ratio=self.pd_head_ratio,
+                num_head_replica=self.num_head_replica,
+                layer_metadata=self.layer_metadata,
+                use_mla=self.use_mla,
+                use_attn_mamba_hybrid=self.use_attn_mamba_hybrid,
+                k_buffer=self.k_buffer,
+                v_buffer=self.v_buffer,
+                enable_kv_quant=self.enable_kv_quant,
+                enable_c8_quant=self.enable_c8_quant,
+                resharding_stream=self.resharding_stream,
+                callback_func=self.send_done_send_signal,
+                reuse_completion_callback=self._complete_layer_reuse,
+            )
+            self._start_transfer_thread(self.kv_send_layer_thread)
+            self._wait_until_ready(self.kv_send_layer_thread, ready_event)
+
+        if self.vllm_config.kv_transfer_config.is_kv_consumer:
+            ready_event = threading.Event()
+            self.kv_recv_layer_thread = KVCacheRecvingLayerThread(
+                self.tp_rank,
+                self.side_channel_port,
+                self.tp_size,
+                self.pd_head_ratio,
+                self.engine_id,
+                metadata,
+                ready_event,
+            )
+            self._start_transfer_thread(self.kv_recv_layer_thread)
+            self._wait_until_ready(self.kv_recv_layer_thread, ready_event)
+
+    def get_finished(self, finished_req_ids: set[str] | None = None) -> tuple[set[str], set[str]]:
+        """Keep the legacy completion tuple and single-group block errors."""
+        results = self._collect_transfer_results(finished_req_ids, legacy_block_errors=True)
+        return results.finished_sending, results.finished_recving
+
+    def wait_for_save(self) -> None:
+        """Finish this step's source reads before its KV blocks can be reused.
+
+        Layer sends still overlap forward computation. Only the final runner
+        hook waits, including the draft forward when finalization is deferred.
+        """
+        self._raise_if_transfer_failed()
+        send_thread = self.kv_send_layer_thread
+        if send_thread is None:
+            return
+        send_queue = send_thread.send_queue
+        with send_queue.all_tasks_done:
+            while True:
+                self._raise_if_transfer_failed()
+                send_thread.raise_if_stopped()
+                if self._shutdown_started:
+                    raise RuntimeError("Mooncake send thread stopped before all saves finished")
+                if not send_queue.unfinished_tasks:
+                    return
+                # Queue.join has no timeout: a fatal callback or shutdown drop
+                # must wake this wait through the periodic health check.
+                send_queue.all_tasks_done.wait(timeout=THREAD_STOP_POLL_SECONDS)
+
+    def get_transfer_results(self, finished_req_ids: set[str] | None = None) -> KVConnectorTransferResults:
+        """Return completed receives and request-level failures in one snapshot."""
+        return self._collect_transfer_results(finished_req_ids)
+
+    def _resolve_receive_results(self, done_wire_ids, failed_wire_ids) -> tuple[set[str], set[str]]:
+        # Compatibility callers may construct the legacy worker without its
+        # device-dependent initializer.
+        if not hasattr(self, "_pending_generation_results"):
+            self._pending_generation_results = {}
+        done: set[str] = set()
+        failed: set[str] = set()
+        for wire_id in done_wire_ids | failed_wire_ids:
+            is_failed = wire_id in failed_wire_ids
+            if isinstance(wire_id, tuple):
+                # An explicit generation never falls back to an external ID,
+                # even if the strings happen to be identical.
+                req_id = wire_id[1]
+                if req_id in self._recving_metadata:
+                    was_failed = self._pending_generation_results.pop(req_id, False)
+                    done.add(req_id)
+                    if is_failed or was_failed:
+                        failed.add(req_id)
+                else:
+                    if (
+                        req_id not in self._pending_generation_results
+                        and len(self._pending_generation_results) >= MAX_PENDING_GENERATION_RESULTS
+                    ):
+                        raise RuntimeError(
+                            "Mooncake layerwise has too many completion generations awaiting scheduler metadata; "
+                            "refusing to discard a completion and leave a request waiting forever"
+                        )
+                    self._pending_generation_results[req_id] = (
+                        self._pending_generation_results.get(req_id, False) or is_failed
+                    )
+            elif wire_id in self.request_map:
+                req_id = self.request_map[wire_id]
+                done.add(req_id)
+                if is_failed:
+                    failed.add(req_id)
+        if self._pending_generation_results:
+            for req_id in self._pending_generation_results.keys() & self._recving_metadata.keys():
+                done.add(req_id)
+                if self._pending_generation_results.pop(req_id):
+                    failed.add(req_id)
+        return done, failed
+
+    def _collect_transfer_results(
+        self, finished_req_ids: set[str] | None, *, legacy_block_errors: bool = False
+    ) -> KVConnectorTransferResults:
+        self._raise_if_transfer_failed()
+        if finished_req_ids and self.kv_send_layer_thread is not None:
+            self.kv_send_layer_thread.retire_finished_requests(finished_req_ids)
+        done_recving, failed_recving = (
+            self.kv_recv_layer_thread.get_and_clear_transfer_results(  # type: ignore[union-attr]
             )
             if self.vllm_config.kv_transfer_config.is_kv_consumer
-            else set()
+            else (set(), set())
         )
-        done_recving = {self.request_map[s] for s in done_recving if s in self.request_map}
+        done_recving, failed_recving = self._resolve_receive_results(done_recving, failed_recving)
         done_recving.update(self.virtual_request)
         self.virtual_request = set()
 
-        failed_recving = (
-            self.kv_recv_layer_thread.get_and_clear_failed_requests()
-            if self.vllm_config.kv_transfer_config.is_kv_consumer and self.kv_recv_layer_thread is not None
-            else set()
-        )
-        failed_recving = {self.request_map[s] for s in failed_recving if s in self.request_map}
-        for req_id in failed_recving:
-            if meta := self._recving_metadata.get(req_id):
-                self._invalid_block_ids.update(block_id for group in meta.local_block_ids for block_id in group)
-        for req_id in done_recving.union(failed_recving):
-            org_req_id = req_id[:-9]
-            self.request_map.pop(org_req_id, None)
+        no_dispatch_failures: set[str] = getattr(self, "_metaserver_no_dispatch_failures", set())
+        failed_recving.update(no_dispatch_failures)
+        no_dispatch_failures.clear()
+        if legacy_block_errors and self.num_kv_cache_groups == 1:
+            for req_id in failed_recving:
+                if meta := self._recving_metadata.get(req_id):
+                    self._invalid_block_ids.update(meta.local_block_ids[0])
+        # Failed transfers must also finish the scheduler's async wait. Keep
+        # their request IDs separate: block IDs can overlap across KV groups.
+        done_recving.update(failed_recving)
+        for req_id in done_recving:
+            org_req_id = get_external_request_id(req_id)
+            if self.request_map.get(org_req_id) == req_id:
+                self.request_map.pop(org_req_id)
             self._recving_metadata.pop(req_id, None)
+            self._pending_generation_results.pop(req_id, None)
         if len(done_recving) > 0:
             logger.info(
                 "Number of completed KV cache recv requests: %s, receive requests: %s", len(done_recving), done_recving
             )
-        return set(), done_recving
+        return KVConnectorTransferResults(
+            finished_recving=done_recving,
+            failed_recving=failed_recving,
+        )
 
     def get_block_ids_with_load_errors(self) -> set[int]:
-        """
-        Return and clear the set of block IDs that failed to load.
-        This is called by the scheduler to identify blocks that need
-        to be retried after a transfer failure.
-        """
+        """Return and clear single-group errors from legacy get_finished calls."""
         result = self._invalid_block_ids
         self._invalid_block_ids = set()
         return result
@@ -590,15 +664,29 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
         remote_pcp_size = req_meta.remote_pcp_size
         remote_dcp_size = req_meta.remote_dcp_size
         remote_tp_size = req_meta.remote_tp_size
-        remote_hosts = [req_meta.remote_host]
-        remote_port = req_meta.remote_port
+        remote_host, remote_port = req_meta.remote_host, req_meta.remote_port
+        if remote_host is None or remote_port is None:
+            raise ValueError("Missing layerwise decoder endpoint")
+        if remote_tp_size is None or remote_pcp_size is None or remote_dcp_size is None:
+            raise ValueError("Missing layerwise decoder parallel sizes")
+        remote_hosts = [remote_host]
         local_transed_tokens = max(req_meta.remote_cache_tokens, req_meta.local_transed_tokens)
         # local_transed_tokens tokens that have already been transmitted on the local side
         local_computed_tokens = req_meta.local_computed_tokens
         prompt_len = req_meta.prompt_len
+        p_tp_size, p_tp_rank = self.tp_size, self.tp_rank
+        p_pcp_size, p_pcp_rank = self.pcp_size, self.pcp_rank
+        if self.pcp_size > 1 and self.dcp_size > 1:
+            # DCP already spans PCP or all TP x PCP ranks. Flatten the
+            # workers once and use the runtime DCP rank within each group,
+            # since vLLM versions differ in their group member ordering.
+            p_tp_size = self.tp_size * self.pcp_size
+            group = (self.tp_rank * self.pcp_size + self.pcp_rank) // self.dcp_size
+            p_tp_rank = group * self.dcp_size + self.dcp_rank
+            p_pcp_size, p_pcp_rank = 1, 0
         p_parallel_info = parallel_info(
-            tp_size=self.tp_size,
-            pcp_size=self.pcp_size,
+            tp_size=p_tp_size,
+            pcp_size=p_pcp_size,
             dcp_size=self.dcp_size,
             pd_head_ratio=self.pd_head_ratio,
             use_mla=self.use_mla,
@@ -610,47 +698,31 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
             pd_head_ratio=self.pd_head_ratio,
             use_mla=self.use_mla,
         )
-        cp_size = self.pcp_size * self.dcp_size
-        # to_trans_idx all tokens that have been processed up to the current step
+        # Completion is global. A CP rank can exhaust its own blocks before
+        # the final chunk, when the Mamba state is still unavailable.
+        if local_computed_tokens >= prompt_len:
+            req_meta.chunk_finish = True
         if req_meta.chunk_finish:
-            to_trans_idx = math.ceil(local_computed_tokens / self.block_size[group_idx])
+            to_trans_idx = math.ceil(prompt_len / self.block_size[group_idx])
         else:
             to_trans_idx = math.floor(local_computed_tokens / self.block_size[group_idx])
-        prompt_block_size = math.ceil(prompt_len / self.block_size[group_idx])
-        #
-        num_local_blocks = prompt_block_size // cp_size + int(
-            (prompt_block_size % cp_size) > (self.pcp_rank * self.dcp_size + self.dcp_rank)
-        )
-        already_send_blocks = to_trans_idx // cp_size + int(
-            (to_trans_idx % cp_size) > (self.pcp_rank * self.dcp_size + self.dcp_rank)
-        )
-        if num_local_blocks == already_send_blocks:
-            req_meta.chunk_finish = True
         transed_idx = math.floor(local_transed_tokens / self.block_size[group_idx])
 
-        p_cp_group = get_cp_group(self.tp_size, self.total_num_kv_heads, self.dcp_size)
+        p_cp_group = get_cp_group(p_tp_size, self.total_num_kv_heads, self.dcp_size)
         d_cp_group = get_cp_group(remote_tp_size, self.total_num_kv_heads, remote_dcp_size)
         logger.debug("Compute cp group for P&D req_id=%r p_cp_group=%r d_cp_group=%r", req_id, p_cp_group, d_cp_group)
 
+        # A request can move within its batch between chunks. Keep one
+        # replica for its lifetime so earlier failures reach the same D rank.
         cp_ratio = len(p_cp_group) // len(d_cp_group)
-        if cp_ratio == 0:
-            selected_p_cp_groups = p_cp_group
-            selected_d_cp_groups = d_cp_group
+        assert cp_ratio >= 1, "Layerwise P needs at least as many KV replicas as D"
+        replica = string_to_int64_hash(req_id) % cp_ratio if cp_ratio > 1 else 0
+        p_head_group_rank = p_tp_rank // self.dcp_size
+        for index, selected_d_cp_group in enumerate(d_cp_group):
+            selected_p_cp_group = p_cp_group[index * cp_ratio + replica]
+            if p_head_group_rank in selected_p_cp_group:
+                break
         else:
-            x = req_idx % cp_ratio
-            start = x * len(d_cp_group)
-            selected_p_cp_groups = p_cp_group[start : (start + len(d_cp_group))]
-            selected_d_cp_groups = d_cp_group
-        assert len(selected_p_cp_groups) == len(selected_d_cp_groups)
-
-        p_head_group_rank = (self.tp_rank - self.dcp_rank) // self.dcp_size
-        selected_p_cp_group = []
-        selected_d_cp_group = []
-        for idx, cp_group in enumerate(selected_p_cp_groups):
-            if p_head_group_rank in cp_group:  # Check whether the rank is in selected_p_cp_groups
-                selected_p_cp_group = cp_group
-                selected_d_cp_group = selected_d_cp_groups[idx]
-        if len(selected_p_cp_group) == 0:
             return {}
 
         logger.debug(
@@ -678,9 +750,21 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
                 req_meta,
                 self.total_num_kv_heads,
                 req_id,
+                complete_cp_group=(
+                    self.pcp_size * self.dcp_size > 1
+                    and any(
+                        size != self.block_size[group_idx] and not isinstance(spec, MambaSpec)
+                        for size, spec in zip(self.block_size, self.kv_cache_specs, strict=True)
+                    )
+                ),
             )
         )
-        transfer_mappings = get_transfer_mappings(
+        # SWA block zero is the shared null page. After alignment it
+        # occupies a full range of P-sized sub-blocks at the start.
+        first_data_block = 0
+        if isinstance(self.kv_cache_specs[group_idx], SlidingWindowSpec):
+            first_data_block = req_meta.remote_block_size[group_idx] // self.block_size[group_idx]
+        return get_transfer_mappings(
             p_rank_block_mapping,
             d_block_rank_mapping,
             pd_head_mapping,
@@ -691,26 +775,54 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
             req_id,
             transed_idx,
             to_trans_idx,
-            self.tp_rank,
-            self.pcp_rank,
+            p_tp_rank,
+            p_pcp_rank,
             self.dcp_rank,
+            first_data_block=first_data_block,
         )
-        return transfer_mappings
 
     def _get_kv_split_metadata_for_mamba(self, req_meta: ReqMeta, req_idx: int, req_id: str, group_idx: int):
-        assert self.tp_size >= req_meta.remote_tp_size, (
-            "Mamba group prefill TP_size must equal or larger than decode TP_size."
-        )
         remote_tp_size = req_meta.remote_tp_size
-        tp_raito = self.tp_size // remote_tp_size
         remote_host = req_meta.remote_host
-        remote_port = req_meta.remote_port + self.tp_rank // tp_raito
+        if remote_host is None or req_meta.remote_port is None or remote_tp_size is None:
+            raise ValueError("Missing Mamba decoder endpoint or TP size")
+        assert self.tp_size >= remote_tp_size, "Mamba prefill TP size must be at least the decode TP size."
+        tp_ratio = self.tp_size // remote_tp_size
+        remote_port = req_meta.remote_port + self.tp_rank // tp_ratio
         transfer_mappings: dict[tuple[str, int], dict[str, Any]] = {}
         if req_meta.chunk_finish:
+            try:
+                # In align mode both tables are indexed by token position.
+                # P and D can reserve different numbers of speculative slots
+                # after the last committed state. The prompt is already N - 1.
+                aligned_indices = None
+                mode = self.vllm_config.cache_config.mamba_cache_mode
+                if mode == "align" and req_meta.prompt_len and req_meta.remote_block_size:
+                    last_token = req_meta.prompt_len - 1
+                    aligned_indices = (
+                        last_token // self.block_size[group_idx],
+                        last_token // req_meta.remote_block_size[group_idx],
+                    )
+                req_meta.mamba_state_blocks[group_idx] = select_mamba_state_blocks(
+                    req_meta.local_block_ids[group_idx],
+                    req_meta.remote_block_ids[group_idx],
+                    mamba_cache_mode=mode,
+                    aligned_state_indices=aligned_indices,
+                    num_speculative_tokens=(
+                        self.vllm_config.speculative_config.num_speculative_tokens
+                        if self.vllm_config.speculative_config is not None
+                        else 0
+                    ),
+                    is_pull=False,
+                )
+            except Exception as error:
+                # Preserve the route and completion count so the existing send
+                # failure path can notify the peer instead of failing bind.
+                req_meta.planning_error = req_meta.planning_error or str(error)
             transfer_mappings[(remote_host, remote_port)] = {
                 "local_block_ids": req_meta.local_block_ids[group_idx],
                 "remote_block_ids": req_meta.remote_block_ids[group_idx],
-                "trans_count": self.tp_size // remote_tp_size,
+                "trans_count": tp_ratio * getattr(self, "pcp_size", 1),
             }
 
         return transfer_mappings
@@ -718,6 +830,7 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
     def _align_remote_block_ids(self, req_meta: ReqMeta):
         remote_block_size = req_meta.remote_block_size
         remote_block_ids = req_meta.remote_block_ids
+        req_meta.remote_block_id_scale = list(self.kernel_block_size_scale)
         for i in range(self.num_kv_cache_groups):
             if isinstance(self.kv_cache_specs[i], MambaSpec):
                 continue
@@ -725,16 +838,16 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
                 assert remote_block_size[i] > self.block_size[i] and remote_block_size[i] % self.block_size[i] == 0, (
                     "Remote block size must be divisible by local block size."
                 )
-                assert self.pcp_size * self.dcp_size * req_meta.remote_pcp_size * req_meta.remote_dcp_size == 1, (
+                assert self.pcp_size == self.dcp_size == req_meta.remote_pcp_size == req_meta.remote_dcp_size == 1, (
                     "Context parallel does not support different P/D block size now."
                 )
                 pd_block_size_ratio = remote_block_size[i] // self.block_size[i]
-                remtote_block_ids_with_scale = [
+                req_meta.remote_block_id_scale[i] *= pd_block_size_ratio
+                remote_block_ids[i] = [
                     block_id * pd_block_size_ratio + j
                     for block_id in remote_block_ids[i]
                     for j in range(pd_block_size_ratio)
                 ]
-                req_meta.remote_block_ids[i] = remtote_block_ids_with_scale
 
     def _get_kernel_block_ids(self, block_ids):
         for i in range(self.num_kv_cache_groups):
@@ -761,6 +874,19 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
                 assert self.kv_recv_layer_thread is not None
                 self.request_map[external_req_id] = req_id
                 self._recving_metadata[req_id] = meta
+            self._record_metaserver_errors(metadata)
+
+    def _record_metaserver_errors(self, metadata: MooncakeLayerwiseConnectorMetadata) -> None:
+        """Fail a pending receive only when the proxy could not have dispatched P."""
+        for req_id, definitely_not_dispatched in metadata.metaserver_errors.items():
+            # The proxy can wait for P until after the HTTP read deadline.
+            # If dispatch is uncertain, keep the receive and let all senders'
+            # terminal notifications determine when it ends and whether it failed.
+            if not definitely_not_dispatched or req_id not in self._recving_metadata:
+                continue
+            if not hasattr(self, "_metaserver_no_dispatch_failures"):
+                self._metaserver_no_dispatch_failures = set()
+            self._metaserver_no_dispatch_failures.add(req_id)
 
     def _new_layerwise_step_controller(self) -> LayerwiseStepController:
         return LayerwiseStepController(
@@ -800,15 +926,42 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
 
     def prepare_layerwise_step(self, metadata: MooncakeLayerwiseConnectorMetadata) -> None:
         """Prepare layerwise hooks once, when metadata is bound before forward."""
+        self._raise_if_transfer_failed()
+        self._layerwise_step_controller = None
+        self._layerwise_step_plan = None
+        self._layerwise_step_metadata = None
+        producer = bool(self.vllm_config.kv_transfer_config.is_kv_producer)
+        if not producer or not metadata.requests:
+            self.current_layer = 0
+            self._cache_write_events = [None] * self.total_layers
+            self._layerwise_step_plan = LayerwiseTransferPlan(
+                producer=producer,
+                requests=metadata.requests if not producer else {},
+                aligned_remote_block_ids=[],
+                send_task=metadata.send_task,
+            )
+            self._layerwise_step_metadata = metadata
+            return
         controller = self._new_layerwise_step_controller()
         plan = controller.prepare(metadata)
         self.current_layer = controller.current_layer
         self._cache_write_events = controller._cache_write_events
         self._layerwise_step_plan = plan
+        self._layerwise_step_controller = controller
+        self._layerwise_step_metadata = metadata
 
     def on_kv_cache_written(self, layer_name: str) -> None:
-        """Thin delegate to the layerwise step controller."""
-        controller = self._new_layerwise_step_controller()
+        """Record the write on this forward's controller."""
+        if not self.vllm_config.kv_transfer_config.is_kv_producer:
+            return
+        plan = getattr(self, "_layerwise_step_plan", None)
+        if plan is not None and not plan.requests:
+            return
+        controller = getattr(self, "_layerwise_step_controller", None)
+        if controller is None:
+            # Legacy direct worker calls have no bind boundary to own a
+            # controller. Preserve their worker-owned counter/event state.
+            controller = self._new_layerwise_step_controller()
         controller.on_written(layer_name)
         self.current_layer = controller.current_layer
 
@@ -821,10 +974,26 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
         **kwargs,
     ) -> None:
         """MooncakeLayerwiseConnector does not save explicitly."""
+        if not self.vllm_config.kv_transfer_config.is_kv_producer:
+            return
+        self._raise_if_transfer_failed()
+        bound_metadata = getattr(self, "_layerwise_step_metadata", None)
+        if bound_metadata is not None and bound_metadata is not connector_metadata:
+            # A direct worker caller may supply new metadata without binding
+            # it. Do not send the previous forward's planned requests.
+            self._layerwise_step_plan = None
+            self._layerwise_step_controller = None
+            self._layerwise_step_metadata = None
         plan = getattr(self, "_layerwise_step_plan", None)
         if plan is None:
+            if not connector_metadata.requests:
+                return
             plan = self._compat_layerwise_plan(connector_metadata)
-        controller = self._new_layerwise_step_controller()
+        if not plan.requests:
+            return
+        controller = getattr(self, "_layerwise_step_controller", None)
+        if controller is None:
+            controller = self._new_layerwise_step_controller()
         controller.save_layer(layer_name, kv_layer, attn_metadata, plan, **kwargs)
         self.current_layer = controller.current_layer
 
@@ -852,7 +1021,7 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
         """Get a socket to the remote host."""
         remote_path = make_zmq_path("tcp", remote_host, remote_handshake_port)
         with self.remote_sockets_lock:
-            if self._shutdown_complete:
+            if self._shutdown_started:
                 raise RuntimeError(
                     "Mooncake layerwise worker is shutting down; refusing to create a new remote socket."
                 )
@@ -883,139 +1052,131 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
     def _close_remote_sockets(self) -> None:
         """Close the remote sockets and ZMQ contexts created by this worker.
 
-        Best effort and idempotent. The worker never returns remote sockets to
-        the pool in the normal path, so every tracked socket is released, not
-        only the pooled ones; shutdown joins the layer threads first, so no
-        owner is still using them. The recv thread's ROUTER socket is owned by
-        ``zmq_ctx`` and is not touched here.
+        Release every tracked socket after the layer threads and foreground
+        handshakes finish. The recv thread's ROUTER socket belongs to ``zmq_ctx``.
         """
-        sockets = getattr(self, "remote_sockets", None)
-        contexts = getattr(self, "remote_socket_contexts", None)
-        if not sockets and not contexts:
-            return
-        pooled: dict[str, deque[Any]] = sockets or {}
-        tracked: dict[Any, Any] = contexts or {}
         lock = getattr(self, "remote_sockets_lock", None)
-        if lock is not None:
-            with lock:
-                self.remote_sockets = defaultdict(deque)
-                self.remote_socket_contexts = {}
-        else:
+        with lock if lock is not None else nullcontext():
+            sockets = getattr(self, "remote_sockets", None)
+            contexts = getattr(self, "remote_socket_contexts", None)
+            if not sockets and not contexts:
+                return
             self.remote_sockets = defaultdict(deque)
             self.remote_socket_contexts = {}
-        owned: set[Any] = set(tracked)
-        for sock_queue in pooled.values():
-            owned.update(sock_queue)
-        poller = getattr(self, "remote_poller", None)
+
+        # A checked-out socket can still own a context without being in the pool.
+        tracked = contexts or {}
+        owned = set(tracked)
+        for queue in (sockets or {}).values():
+            owned.update(queue)
         for sock in owned:
-            if poller is not None:
-                try:
-                    poller.unregister(sock)
-                except Exception as error:
-                    logger.warning("Failed to unregister layerwise remote socket. error=%s. ", error)
-            try:
-                sock.close(linger=0)
-            except Exception as error:
-                logger.warning("Failed to close layerwise remote socket. error=%s. ", error)
-            ctx = tracked.get(sock)
-            if ctx is None:
-                continue
-            try:
-                ctx.destroy(linger=0)
-            except Exception as error:
-                logger.warning("Failed to destroy layerwise remote socket context. error=%s. ", error)
+            self._release_remote_socket(sock, tracked.get(sock))
 
     def _discard_remote_socket(self, sock: Any) -> None:
-        """Release a remote socket that will never be returned to the pool.
-
-        Best effort and idempotent. A failed metadata query leaves a REQ socket
-        that is registered in the shared poller and owns a ZMQ context; neither
-        is reachable through the socket pool, so keeping them would accumulate
-        one poller entry and one native context on every retry.
-        """
+        """Release a checked-out REQ socket after a failed metadata query."""
         if sock is None:
             return
+        lock = getattr(self, "remote_sockets_lock", None)
+        with lock if lock is not None else nullcontext():
+            contexts = getattr(self, "remote_socket_contexts", None)
+            ctx = contexts.pop(sock, None) if contexts is not None else None
+        self._release_remote_socket(sock, ctx)
+
+    def _release_remote_socket(self, sock: Any, ctx: Any) -> None:
+        """Release detached resources outside the pool lock, even if one step fails."""
         poller = getattr(self, "remote_poller", None)
         if poller is not None:
             try:
                 poller.unregister(sock)
             except Exception as error:
                 logger.warning("Failed to unregister layerwise remote socket. error=%s. ", error)
-        contexts = getattr(self, "remote_socket_contexts", None)
-        lock = getattr(self, "remote_sockets_lock", None)
-        ctx = None
-        if contexts is not None:
-            if lock is not None:
-                with lock:
-                    ctx = contexts.pop(sock, None)
-            else:
-                ctx = contexts.pop(sock, None)
         try:
             sock.close(linger=0)
         except Exception as error:
             logger.warning("Failed to close layerwise remote socket. error=%s. ", error)
-        if ctx is None:
-            return
-        try:
-            ctx.destroy(linger=0)
-        except Exception as error:
-            logger.warning("Failed to destroy layerwise remote socket context. error=%s. ", error)
+        if ctx is not None:
+            try:
+                ctx.destroy(linger=0)
+            except Exception as error:
+                logger.warning("Failed to destroy layerwise remote socket context. error=%s. ", error)
 
     def update_decoder_info(self, req_id, req_meta: ReqMeta):
+        if self._shutdown_started:
+            raise RuntimeError("Mooncake layerwise worker is shutting down")
+        if req_meta.remote_host is None or req_meta.remote_port is None:
+            raise ValueError("Missing layerwise decoder endpoint")
         if (
             req_meta.remote_engine_id not in self.remote_layer_metadata
             or req_meta.remote_port not in self.remote_layer_metadata[req_meta.remote_engine_id]
         ):
-            sock: Any = None
+            # Only cache misses perform foreground I/O. Count these under
+            # the shutdown lock, but never hold it while polling or writing.
+            with self._shutdown_lock:
+                if self._shutdown_started:
+                    raise RuntimeError("Mooncake layerwise worker is shutting down")
+                self._active_handshakes += 1
             try:
-                encoded_data = self.encoder.encode((GET_META_MSG, req_id))
-                sock = self._get_remote_socket(req_meta.remote_host, req_meta.remote_port)
-                path = f"{req_meta.remote_host}:{req_meta.remote_port}"
-                ensure_zmq_send(sock, encoded_data, path)
-                metadata_bytes = ensure_zmq_recv_with_poller(sock, self.remote_poller, path)
-                agent_meta: MooncakeAgentMetadata = self.decoder.decode(metadata_bytes)
-            except Exception as e:
-                logger.error(
-                    "Query to port and kv base addr for request fail. req_id=%s, source=%s:%s, error=%s. ",
-                    req_id,
-                    req_meta.remote_host,
-                    req_meta.remote_port,
-                    e,
-                )
-                self._discard_remote_socket(sock)
-                raise e
-            assert req_meta.remote_engine_id != self.engine_id, (
-                f"Conflict engine id {req_meta.remote_engine_id} with local engine id {self.local_engine_id}."
-            )
-            self.remote_layer_metadata[req_meta.remote_engine_id][req_meta.remote_port] = agent_meta.layer_metadata
-            self.remote_te_port[req_meta.remote_engine_id][req_meta.remote_port] = agent_meta.te_rpc_port
-            logger.debug(
-                "Query to port and kv base addr for request %s from %s:%s success "
-                "agent_meta.layer_metadata=%r agent_meta.te_rpc_port=%r",
-                req_id,
-                req_meta.remote_host,
-                req_meta.remote_port,
-                agent_meta.layer_metadata,
-                agent_meta.te_rpc_port,
-            )
-            if self.pd_head_ratio > 1:
-                # for tp inequal, pre-create link to prevent alltoall out of memory
-                session_id = f"{req_meta.remote_host}:{agent_meta.te_rpc_port}"
-                first_layer_name = next(iter(self.layer_metadata.keys()))
-                ret = self.engine.batch_transfer_sync_write(
-                    session_id,
-                    [self.layer_metadata[first_layer_name].kv_caches_base_addr[0]],
-                    [agent_meta.layer_metadata[first_layer_name].kv_caches_base_addr[0]],
-                    [128],
-                )
-                if ret < 0:
-                    logger.error("Mooncake transfer failed to create link. session_id=%s, ret=%d. ", session_id, ret)
+                self._query_decoder_info(req_id, req_meta.remote_engine_id, req_meta.remote_host, req_meta.remote_port)
+            finally:
+                with self._shutdown_lock:
+                    self._active_handshakes -= 1
+                    finish_shutdown = self._shutdown_started and not self._active_handshakes
+                if finish_shutdown:
+                    self.shutdown()
         req_meta.remote_te_rpc_port = self.remote_te_port[req_meta.remote_engine_id][req_meta.remote_port]
         req_meta.remote_layer_metadata = self.remote_layer_metadata[req_meta.remote_engine_id][req_meta.remote_port]
         return req_meta
 
+    def _query_decoder_info(
+        self, req_id: str, remote_engine_id: str | None, remote_host: str, remote_port: int
+    ) -> None:
+        sock: Any = None
+        try:
+            encoded_data = self.encoder.encode((GET_META_MSG, req_id))
+            sock = self._get_remote_socket(remote_host, remote_port)
+            path = f"{remote_host}:{remote_port}"
+            ensure_zmq_send(sock, encoded_data, path)
+            metadata_bytes = ensure_zmq_recv_with_poller(sock, self.remote_poller, path)
+            agent_meta: MooncakeAgentMetadata = self.decoder.decode(metadata_bytes)
+        except Exception as e:
+            logger.error(
+                "Query to port and kv base addr for request fail. req_id=%s, source=%s:%s, error=%s. ",
+                req_id,
+                remote_host,
+                remote_port,
+                e,
+            )
+            self._discard_remote_socket(sock)
+            raise e
+        assert remote_engine_id != self.engine_id, (
+            f"Conflict engine id {remote_engine_id} with local engine id {self.local_engine_id}."
+        )
+        self.remote_layer_metadata[remote_engine_id][remote_port] = agent_meta.layer_metadata
+        self.remote_te_port[remote_engine_id][remote_port] = agent_meta.te_rpc_port
+        logger.debug(
+            "Query to port and kv base addr for request %s from %s:%s success "
+            "agent_meta.layer_metadata=%r agent_meta.te_rpc_port=%r",
+            req_id,
+            remote_host,
+            remote_port,
+            agent_meta.layer_metadata,
+            agent_meta.te_rpc_port,
+        )
+        if self.pd_head_ratio > 1:
+            # for tp inequal, pre-create link to prevent alltoall out of memory
+            session_id = f"{remote_host}:{agent_meta.te_rpc_port}"
+            first_layer_name = next(iter(self.layer_metadata.keys()))
+            ret = self.engine.batch_transfer_sync_write(
+                session_id,
+                [self.layer_metadata[first_layer_name].kv_caches_base_addr[0]],
+                [agent_meta.layer_metadata[first_layer_name].kv_caches_base_addr[0]],
+                [128],
+            )
+            if ret < 0:
+                logger.error("Mooncake transfer failed to create link. session_id=%s, ret=%d. ", session_id, ret)
+
     def send_done_send_signal(self, req_id, req_meta, group_idx, trans_flag: bool = True):
-        external_req_id = get_external_request_id(req_id)
+        external_req_id = req_meta.remote_external_request_id or get_external_request_id(req_id)
         send_msg_type = DONE_SENDING_MSG if trans_flag else FAILED_SENDING_MSG
         logger.info(
             "Sending transmitting signal %s for request %s to %s:%d",
@@ -1028,14 +1189,20 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
             path = make_zmq_path("tcp", req_meta.remote_host, req_meta.remote_port)
             msg_encoder = msgspec.msgpack.Encoder()
             side_channel_path = f"{self.side_channel_host}:{self.handshake_port}"
-            encoded_data = msg_encoder.encode(
-                (send_msg_type, external_req_id, req_meta.trans_count[group_idx], side_channel_path)
+            notification: tuple[bytes | str | int, ...] = (
+                send_msg_type,
+                external_req_id,
+                req_meta.trans_count[group_idx],
+                side_channel_path,
             )
+            if req_meta.remote_request_id is not None:
+                notification += (req_meta.remote_request_id,)
+            encoded_data = msg_encoder.encode(notification)
             max_retries = 3
             for attempt in range(1, max_retries + 1):
                 try:
                     with zmq_ctx(zmq.REQ, path) as sock:  # type: ignore
-                        sock.setsockopt(zmq.SNDTIMEO, int(self.timeout * 1000))
+                        sock.setsockopt(zmq.SNDTIMEO, int(self.timeout * 1000))  # type: ignore[attr-defined]
                         ensure_zmq_send(sock, encoded_data, f"{req_meta.remote_host}:{req_meta.remote_port}")
                         if not sock.poll(int(self.timeout * 1000), zmq.POLLIN):  # type: ignore[attr-defined]
                             raise TimeoutError(

@@ -31,29 +31,13 @@ def test_pull_base_port_matches_legacy(dp_index, tp_size, pp_size, pcp_size):
 
 
 @pytest.mark.parametrize("tp_rank,tp_size", [(0, 2), (1, 2), (0, 4), (3, 4)])
-@pytest.mark.parametrize("pp_rank,pp_size", [(0, 1), (0, 2), (1, 2)])
+@pytest.mark.parametrize("pp_rank", [0, 1])
 @pytest.mark.parametrize("pcp_rank,pcp_size", [(0, 1), (0, 2), (1, 2)])
-def test_pull_device_index_matches_legacy(tp_rank, tp_size, pp_rank, pp_size, pcp_rank, pcp_size):
-    legacy = (pp_rank * pcp_size + pcp_rank) * tp_size + tp_rank
-    actual = pull_device_index(pp_rank=pp_rank, pcp_size=pcp_size, pcp_rank=pcp_rank, tp_size=tp_size, tp_rank=tp_rank)
-    assert actual == legacy
-
-
-@pytest.mark.parametrize("tp_rank,tp_size", [(0, 2), (1, 2), (0, 4), (3, 4)])
-@pytest.mark.parametrize("pp_rank,pp_size", [(0, 1), (0, 2), (1, 2)])
-@pytest.mark.parametrize("pcp_rank,pcp_size", [(0, 1), (0, 2), (1, 2)])
-def test_pull_handshake_port_matches_legacy(tp_rank, tp_size, pp_rank, pp_size, pcp_rank, pcp_size):
-    base_port = KV_PORT + 0 * tp_size * pp_size * pcp_size
-    legacy = base_port + (pp_rank * pcp_size + pcp_rank) * tp_size + tp_rank
-    actual = pull_handshake_port(
-        base_port=base_port,
-        pp_rank=pp_rank,
-        pcp_size=pcp_size,
-        pcp_rank=pcp_rank,
-        tp_size=tp_size,
-        tp_rank=tp_rank,
-    )
-    assert actual == legacy
+def test_pull_rank_and_handshake_port_match_legacy(tp_rank, tp_size, pp_rank, pcp_rank, pcp_size):
+    ranks = dict(pp_rank=pp_rank, pcp_size=pcp_size, pcp_rank=pcp_rank, tp_size=tp_size, tp_rank=tp_rank)
+    index = (pp_rank * pcp_size + pcp_rank) * tp_size + tp_rank
+    assert pull_device_index(**ranks) == index
+    assert pull_handshake_port(base_port=KV_PORT, **ranks) == KV_PORT + index
 
 
 def test_pull_handshake_ports_unique_per_rank():

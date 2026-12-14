@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 
 class MooncakeConnector(MooncakeConnectorBase):
-    """Pull-side facade; the six shared delegations live in the base class."""
+    """Pull-side facade for scheduler and worker hooks."""
 
     _shutdown_complete: bool = False
 
@@ -57,15 +57,11 @@ class MooncakeConnector(MooncakeConnectorBase):
 
     def shutdown(self) -> None:
         """Idempotent connector shutdown; delegates to the worker side."""
-        if self._shutdown_complete:
+        if self._shutdown_complete and (self.connector_worker is None or self.connector_worker.shutdown_complete):
             return
-        self._shutdown_complete = True
         if self.connector_worker is not None:
             self.connector_worker.shutdown()
-
-    def on_new_request(self, request: "Request") -> None:
-        assert self.connector_scheduler is not None
-        self.connector_scheduler.on_new_request(request)
+        self._shutdown_complete = self.connector_worker is None or self.connector_worker.shutdown_complete
 
     def request_finished(
         self,
@@ -82,11 +78,6 @@ class MooncakeConnector(MooncakeConnectorBase):
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.request_finished(request, block_ids)
-
-    def get_block_ids_with_load_errors(self) -> set[int]:
-        """Get the block ids whose KV load failed."""
-        assert self.connector_worker is not None
-        return self.connector_worker.get_block_ids_with_load_errors()
 
     def get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorTransferResults:
         assert self.connector_worker is not None

@@ -1,9 +1,4 @@
-"""Compatibility tests for the shared mooncake v1 common package.
-
-These tests lock the two contracts that the protocol/tracker extraction must
-preserve: the legacy import surface of the two V1 connector modules and the
-msgspec wire field order/defaults of the exchanged metadata structures.
-"""
+"""Mooncake V1 wire format and task tracker contracts."""
 
 import sys
 import time
@@ -12,8 +7,6 @@ from dataclasses import dataclass
 import msgspec
 from vllm import envs
 
-from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_connector as pull_connector
-from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_layerwise_connector as layerwise_connector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common import protocol, tracker
 
 # Field order of the metadata encoded on the wire. Hardcoded on purpose: it must
@@ -34,33 +27,6 @@ PULL_AGENT_METADATA_FIELDS = (
 PULL_AGENT_METADATA_DEFAULT_FIELDS = ("local_ip", "handshake_port")
 LAYERWISE_AGENT_METADATA_FIELDS = ("te_rpc_port", "layer_metadata")
 LAYER_METADATA_FIELDS = ("tensor_group_idx", "kv_caches_base_addr", "block_len", "block_size_scale", "block_stride")
-
-
-def _same_definition(left, right):
-    """True when both names resolve to the same definition.
-
-    Identity is not asserted here: the kv_offload suite pops and re-imports the
-    kv_transfer modules from sys.modules, so a module object captured at import
-    time can be a different instance carrying the same definition.
-    """
-    return (getattr(left, "__module__", None), getattr(left, "__qualname__", None)) == (
-        getattr(right, "__module__", None),
-        getattr(right, "__qualname__", None),
-    )
-
-
-def test_legacy_import_surface():
-    """Both connectors keep re-exporting the migrated symbols."""
-    assert pull_connector.GET_META_MSG == protocol.GET_META_MSG
-    assert pull_connector.DONE_RECVING_MSG == protocol.DONE_RECVING_MSG
-    assert _same_definition(pull_connector.RemotePortInfo, protocol.RemotePortInfo)
-    assert _same_definition(pull_connector.MooncakeAgentMetadata, protocol.PullAgentMetadata)
-    assert _same_definition(pull_connector.KVCacheTaskTracker, tracker.KVCacheTaskTracker)
-
-    assert layerwise_connector.DONE_SENDING_MSG == protocol.DONE_SENDING_MSG
-    assert layerwise_connector.FAILED_SENDING_MSG == protocol.FAILED_SENDING_MSG
-    assert _same_definition(layerwise_connector.LayerMetadata, protocol.LayerMetadata)
-    assert _same_definition(layerwise_connector.MooncakeAgentMetadata, protocol.LayerwiseAgentMetadata)
 
 
 def test_agent_metadata_preserves_fields_and_adds_optional_stride():

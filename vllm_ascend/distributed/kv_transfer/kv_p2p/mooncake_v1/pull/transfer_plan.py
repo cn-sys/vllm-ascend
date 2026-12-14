@@ -23,6 +23,7 @@ import math
 import random
 from collections import defaultdict
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -30,6 +31,8 @@ from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.block_selection import (
     is_dcp_replicated_attention_group,
+    select_mamba_state_blocks,
+    transfer_groups_need_independent_block_ids,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.transport import string_to_int64_hash
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.metadata import GroupPull
@@ -39,6 +42,46 @@ if TYPE_CHECKING:
 
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.protocol import RemotePortInfo
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.metadata import ReqMeta
+
+
+def plan_mamba_group_pulls(
+    group_pulls: list[GroupPull],
+    kv_group2layeridx: dict[int, tuple[dict[str, Any], list[int]]],
+    local_block_ids: "BlockIds",
+    remote_block_ids: "BlockIds",
+    *,
+    block_size_scale: list[list[int]],
+    mamba_cache_mode: str | None,
+    num_speculative_tokens: int,
+) -> list[GroupPull]:
+    """Attach state-bearing blocks to the already routed TP/PP pull plan.
+
+    Preserve the original full block tables: attention/reformat and D2RH
+    consumers still need them. Empty groups are notification-only pulls.
+    """
+    if not any(kv_group2layeridx[pull.group_id][0]["kv_cache_spec_type"] == "MambaSpec" for pull in group_pulls):
+        return group_pulls
+    independent_blocks = transfer_groups_need_independent_block_ids(kv_group2layeridx, block_size_scale)
+    planned = []
+    for pull in group_pulls:
+        group_spec, layer_indices = kv_group2layeridx[pull.group_id]
+        if group_spec["kv_cache_spec_type"] != "MambaSpec" or not layer_indices:
+            planned.append(pull)
+            continue
+        block_id_idx = pull.group_id if independent_blocks else group_spec.get("kv_cache_group_id", pull.group_id)
+        local_blocks = local_block_ids[block_id_idx]
+        if not local_blocks:
+            planned.append(pull)
+            continue
+        local_state, remote_state = select_mamba_state_blocks(
+            local_blocks,
+            remote_block_ids[block_id_idx],
+            mamba_cache_mode=mamba_cache_mode,
+            num_speculative_tokens=num_speculative_tokens,
+            is_pull=True,
+        )
+        planned.append(replace(pull, local_state_block_id=local_state, remote_state_block_id=remote_state))
+    return planned
 
 
 def kv_head_groups(*, num_key_value_heads: int, use_mla: bool, use_sparse: bool, tp_size: int) -> list[tuple[int, ...]]:  # type: ignore[return]

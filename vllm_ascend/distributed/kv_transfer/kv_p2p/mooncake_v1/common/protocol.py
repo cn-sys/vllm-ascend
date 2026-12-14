@@ -5,8 +5,8 @@ The pull connector (``mooncake_connector``) and the layerwise connector
 (``mooncake_layerwise_connector``) exchange these message types and metadata
 structures over ZMQ. The field names, field order and default values are part
 of the wire format. Optional additions must decode older metadata using safe
-defaults. This module intentionally depends only on
-the standard library and ``msgspec``.
+defaults. Loading the wire types requires only the standard library and
+``msgspec``.
 """
 
 from dataclasses import dataclass, field
@@ -21,6 +21,9 @@ DONE_RECVING_MSG = b"done_recving_msg"
 # Messages exchanged by the layerwise connector handshake.
 DONE_SENDING_MSG = b"done_sending_msg"
 FAILED_SENDING_MSG = b"failed_sending_msg"
+
+# InputProcessor.assign_request_id appends a hyphen and eight UUID characters.
+_RANDOM_REQUEST_ID_SUFFIX_LENGTH = 9
 
 
 class RemotePortInfo(TypedDict):
@@ -69,7 +72,11 @@ __all__ = [
 ]
 
 
-def get_external_request_id(request_id: str):
-    # NOTE(zxr): vLLM PR #27987 add additional suffix
-    # to EngineCore request_id with len(suffix) == 9
-    return request_id[:-9]
+def get_external_request_id(request_id: str) -> str:
+    # Keep wire decoding independent of vLLM initialization. Match the
+    # input processor even when an external ID ends in a suffix-like string.
+    from vllm import envs
+
+    if envs.VLLM_DISABLE_REQUEST_ID_RANDOMIZATION:
+        return request_id
+    return request_id[:-_RANDOM_REQUEST_ID_SUFFIX_LENGTH]

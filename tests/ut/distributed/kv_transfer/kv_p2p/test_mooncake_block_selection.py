@@ -86,37 +86,22 @@ class FakeRequest:
 # --------------------------------------------------------------------- pull
 
 
-def test_transfer_block_ids_trims_attention_mtp_blocks():
-    block_ids = transfer_block_ids(
-        ([10, 11, 12, 13, 14],),
-        33,
-        group_transfer_info=[_group_info()],
-        mamba_cache_mode=None,
-        dcp_size=1,
-    )
-    assert block_ids == ([10, 11, 12],)
-
-
-def test_transfer_block_ids_selects_aligned_prompt_state_block():
-    block_ids = transfer_block_ids(
-        ([20, 21, 22, 23, 24],),
-        33,
-        group_transfer_info=[_group_info(is_state_group=True)],
-        mamba_cache_mode="align",
-        dcp_size=1,
-    )
-    assert block_ids == ([22],)
-
-
-def test_transfer_block_ids_keeps_non_aligned_state_group():
-    block_ids = transfer_block_ids(
-        ([20, 21, 22, 23],),
-        16,
-        group_transfer_info=[_group_info(is_state_group=True)],
-        mamba_cache_mode="none",
-        dcp_size=1,
-    )
-    assert block_ids == ([20, 21, 22, 23],)
+@pytest.mark.parametrize(
+    "blocks,prompt_len,group,mode,dcp,expected",
+    [
+        pytest.param([10, 11, 12, 13, 14], 33, _group_info(), None, 1, [10, 11, 12], id="attention-mtp"),
+        pytest.param([20, 21, 22, 23, 24], 33, _group_info(is_state_group=True), "align", 1, [22], id="aligned-state"),
+        pytest.param(
+            [20, 21, 22, 23], 16, _group_info(is_state_group=True), "none", 1, [20, 21, 22, 23], id="full-state"
+        ),
+        pytest.param([30, 31, 32, 33], 64, _group_info(tokens_per_block=32), None, 1, [30, 31], id="compressed"),
+        pytest.param([50, 51, 52], 32, _group_info(), None, 2, [50], id="dcp"),
+        pytest.param([40, 41, 42, 43, 44], 48, _group_info(blocks_per_window=3), None, 1, [40, 41, 42], id="swa-mtp"),
+    ],
+)
+def test_transfer_block_ids(blocks, prompt_len, group, mode, dcp, expected):
+    result = transfer_block_ids((blocks,), prompt_len, group_transfer_info=[group], mamba_cache_mode=mode, dcp_size=dcp)
+    assert result == (expected,)
 
 
 def test_transfer_block_ids_rejects_short_aligned_state_metadata():
@@ -134,53 +119,14 @@ def test_transfer_block_ids_rejects_short_aligned_state_metadata():
     )
 
 
-def test_transfer_block_ids_uses_compressed_prompt_len():
-    block_ids = transfer_block_ids(
-        ([30, 31, 32, 33],),
-        64,
-        group_transfer_info=[_group_info(tokens_per_block=32)],
-        mamba_cache_mode=None,
-        dcp_size=1,
-    )
-    assert block_ids == ([30, 31],)
-
-
-def test_transfer_block_ids_applies_dcp_grouping():
-    block_ids = transfer_block_ids(
-        ([50, 51, 52],),
-        32,
-        group_transfer_info=[_group_info()],
-        mamba_cache_mode=None,
-        dcp_size=2,
-    )
-    assert block_ids == ([50],)
-
-
-def test_transfer_block_ids_trims_sliding_window_mtp_blocks():
-    block_ids = transfer_block_ids(
-        ([40, 41, 42, 43, 44],),
-        48,
-        group_transfer_info=[_group_info(blocks_per_window=3)],
-        mamba_cache_mode=None,
-        dcp_size=1,
-    )
-    assert block_ids == ([40, 41, 42],)
-
-
-def test_swa_transfer_block_ids_clips_sliding_window_group():
-    block_ids = swa_transfer_block_ids(
-        ([40, 41, 42, 43, 44],),
-        group_transfer_info=[_group_info(blocks_per_window=3)],
-    )
-    assert block_ids == ([42, 43, 44],)
-
-
-def test_swa_transfer_block_ids_drops_zero_from_sliding_window_tail():
-    block_ids = swa_transfer_block_ids(
-        ([0, 10],),
-        group_transfer_info=[_group_info(blocks_per_window=2)],
-    )
-    assert block_ids == ([10],)
+@pytest.mark.parametrize(
+    "blocks,window,expected",
+    [([40, 41, 42, 43, 44], 3, [42, 43, 44]), ([0, 10], 2, [10])],
+    ids=["window-tail", "drop-null-block"],
+)
+def test_swa_transfer_block_ids(blocks, window, expected):
+    result = swa_transfer_block_ids((blocks,), group_transfer_info=[_group_info(blocks_per_window=window)])
+    assert result == (expected,)
 
 
 def test_transfer_then_swa_trims_mtp_before_zero_filter():
@@ -210,11 +156,11 @@ def test_transfer_and_swa_reject_group_count_mismatch():
         swa_transfer_block_ids(([1],), group_transfer_info=group_transfer_info)
 
 
-@pytest.mark.parametrize("need_truncate", [False, True])
-@pytest.mark.parametrize("num_prompt_tokens", [0, 1, 2, 32])
-def test_state_prefill_token_count_boundary(need_truncate, num_prompt_tokens):
-    expected = num_prompt_tokens - 1 if need_truncate and num_prompt_tokens > 1 else num_prompt_tokens
-    assert state_prefill_token_count(num_prompt_tokens, need_truncate=need_truncate) == expected
+@pytest.mark.parametrize("tokens,truncated", [(0, 0), (1, 1), (2, 1), (32, 31)])
+def test_state_prefill_token_count_boundary(tokens, truncated):
+    for count in (state_prefill_token_count, hybrid_prefill_token_count):
+        assert count(tokens, need_truncate=False) == tokens
+        assert count(tokens, need_truncate=True) == truncated
 
 
 def test_truncate_request_for_prefill_truncates_once():
@@ -285,29 +231,13 @@ def test_truncate_request_for_prefill_guards(params, prompt_token_ids, num_promp
         assert params.get("_p_side_truncated", False) is expected_truncated_flag
 
 
-# ---------------------------------------------------------------- layerwise
-
-
-@pytest.mark.parametrize("need_truncate", [False, True])
-@pytest.mark.parametrize("num_prompt_tokens", [0, 1, 2, 32])
-def test_hybrid_prefill_token_count_boundary(need_truncate, num_prompt_tokens):
-    expected = num_prompt_tokens - 1 if need_truncate and num_prompt_tokens > 1 else num_prompt_tokens
-    assert hybrid_prefill_token_count(num_prompt_tokens, need_truncate=need_truncate) == expected
-
-
-def test_truncate_request_for_hybrid_prefill_need_truncate_guard():
-    request = FakeRequest(kv_transfer_params={}, prompt_token_ids=[1, 2, 3])
-    truncate_request_for_hybrid_prefill(request, need_truncate=False)
+@pytest.mark.parametrize("params,need_truncate", [({}, False), ({"_p_side_truncated": True}, True)])
+def test_hybrid_truncation_guards(params, need_truncate):
+    request = FakeRequest(kv_transfer_params=params, prompt_token_ids=[1, 2, 3])
+    truncate_request_for_hybrid_prefill(request, need_truncate=need_truncate)
     assert request.prompt_token_ids == [1, 2, 3]
     assert request.num_prompt_tokens == 3
     assert request.max_tokens == 16
-
-
-def test_truncate_request_for_hybrid_prefill_already_truncated_guard():
-    request = FakeRequest(kv_transfer_params={"_p_side_truncated": True}, prompt_token_ids=[1, 2, 3])
-    truncate_request_for_hybrid_prefill(request, need_truncate=True)
-    assert request.prompt_token_ids == [1, 2, 3]
-    assert request.num_prompt_tokens == 3
 
 
 def test_truncate_request_for_hybrid_prefill_prompt_embeds_path():

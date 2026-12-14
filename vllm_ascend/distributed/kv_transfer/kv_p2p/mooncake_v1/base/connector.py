@@ -4,12 +4,14 @@
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
     SupportsHMA,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -17,7 +19,14 @@ if TYPE_CHECKING:
 
 
 class MooncakeConnectorBase(KVConnectorBase_V1, SupportsHMA):
-    """Six facade methods whose bodies are identical in both connectors."""
+    """Shared V1 facade for peer-to-peer KV transfers."""
+
+    _cache_hit_source = CacheHitSource.P2P
+
+    @classmethod
+    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+        # Both workers register device KV storage with the transfer engine.
+        return KVCacheAccess.REGISTERS
 
     def build_connector_meta(
         self,
@@ -36,13 +45,18 @@ class MooncakeConnectorBase(KVConnectorBase_V1, SupportsHMA):
         # Mooncake restores the request's own transfer blocks.
         return self._kv_cache_config.transfer_group_ids
 
+    def on_new_request(self, request: "Request") -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_new_request(request)
+
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
 
-    ############################################################
-    # Worker Side Methods
-    ############################################################
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        assert self.connector_worker is not None
+        return self.connector_worker.get_block_ids_with_load_errors()
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)

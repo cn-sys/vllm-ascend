@@ -94,7 +94,7 @@ import json
 import os
 import sys
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
 from typing import NamedTuple
 
@@ -119,6 +119,9 @@ class SSEFrame(NamedTuple):
 
 class SSEFrameParser:
     def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
         self._buffer = bytearray()
         self._is_sse: bool | None = None
         self._done = False
@@ -193,9 +196,11 @@ class SSEFrameParser:
         return SSEFrame(payload, True, raw)
 
 
-async def iter_response_frames(source: AsyncGenerator[bytes, None]) -> AsyncGenerator[SSEFrame, None]:
+async def iter_response_frames(
+    source: AsyncGenerator[bytes, None], parser: SSEFrameParser | None = None
+) -> AsyncGenerator[SSEFrame, None]:
     """Yield complete events, and flush non-streaming JSON at clean EOF only."""
-    parser = SSEFrameParser()
+    parser = parser or SSEFrameParser()
     async with aclosing(source):
         async for chunk in source:
             for frame in parser.feed(chunk):
@@ -316,7 +321,9 @@ class ProxyState:
             for request_id in request_ids:
                 self.req_data_dict.pop(request_id, None)
             self.metaserver_params.pop(parent_request_id, None)
-            self.metaserver_ready_events.pop(parent_request_id, None)
+            ready = self.metaserver_ready_events.pop(parent_request_id, None)
+            if ready is not None:
+                ready.set()
             self.metaserver_dispatch_tasks.pop(parent_request_id, None)
             self.req_to_prefiller.pop(parent_request_id, None)
 
@@ -521,7 +528,8 @@ async def send_request_to_service(
                 result_future = proxy_state.req_id_future[request_id]
                 result_future.set_result(response.json()["kv_transfer_params"])
             return
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
+        # Retrying after P may have started could write into reused D blocks.
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
             logger.warning("Attempt %s failed for %s (request_id=%s): %s", attempt, endpoint, request_id, e)
             last_exc = e
             if attempt < max_retries:
@@ -538,36 +546,28 @@ async def stream_service_response_with_retry(
     request_id: str,
     max_retries: int = 3,
     base_delay: float = 0.2,
+    prepare_retry: Callable[[], Awaitable[str]] | None = None,
 ):
-    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
     for attempt in range(1, max_retries + 1):
+        if attempt > 1 and prepare_retry is not None:
+            request_id = await prepare_retry()
+        headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
+        first_chunk_sent = False
         try:
             async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
                 response.raise_for_status()
-                first_chunk_sent = False
                 async for chunk in response.aiter_bytes():
                     first_chunk_sent = True
                     yield chunk
                 return  # Success, exit after streaming
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
-            if attempt < max_retries:
-                logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
-                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-            else:
-                logger.error("All %s attempts failed for streaming %s.", max_retries, endpoint)
-                raise e
-        except Exception as e:
-            # If any chunk has been sent, do not retry, just log and drop
-            if "first_chunk_sent" in locals() and first_chunk_sent:
-                logger.error("Streaming to client interrupted after response started: %s", e)
+        except Exception as error:
+            if first_chunk_sent and not isinstance(error, (httpx.RequestError, httpx.HTTPStatusError)):
+                logger.error("Streaming to client interrupted after response started: %s", error)
                 return
-            else:
-                if attempt < max_retries:
-                    logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
-                    await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-                else:
-                    logger.error("All %s attempts failed for streaming %s.", max_retries, endpoint)
-                    raise e
+            if attempt == max_retries:
+                raise
+            logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, error)
+            await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
 
 
 def get_api_request_id(api, req_id, prompt_idx=0):
@@ -590,6 +590,7 @@ def get_api_request_ids(api, req_id, req_data):
 
 
 async def _handle_completions(api: str, request: Request):
+    api = api.removeprefix("/v1")
     try:
         req_data = await request.json()
         req_body = await request.body()
@@ -602,6 +603,9 @@ async def _handle_completions(api: str, request: Request):
             "do_remote_prefill": True,
             "metaserver": f"http://{global_args.host}:{global_args.port}/v1/metaserver",
         }
+        if len(request_ids_api) > 1:
+            # Count local cache hits towards the batch without scheduling a receive.
+            req_data["kv_transfer_params"]["notify_local_prefill"] = True
         # Select decoder
         decoder_score = proxy_state.calculate_decode_scores(request_length)
         logger.debug("Decoder score: %f", decoder_score)
@@ -610,7 +614,6 @@ async def _handle_completions(api: str, request: Request):
         decoder = proxy_state.decoders[decoder_idx]
         # logger.debug("Using %s %s", prefiller.url, decoder.url)
         # Stream response from decoder
-        released_kv = False
 
         # Record request info for recompute
         stream_flag = bool(req_data.get("stream", False))
@@ -630,9 +633,20 @@ async def _handle_completions(api: str, request: Request):
         origin_max_tokens = req_data.get("max_tokens", 16)
 
         async def generate_stream():
-            nonlocal released_kv
+            parser = SSEFrameParser()
+
+            async def prepare_retry() -> str:
+                nonlocal request_id
+                # Keep both the block destinations and partial bytes local to one D attempt.
+                parser.reset()
+                await proxy_state.cleanup_request_batch(request_id)
+                request_id = await proxy_state.next_req_id()
+                proxy_state.register_request_batch(
+                    request_id, get_api_request_ids(api, request_id, req_data), req_data, request_length, api
+                )
+                return request_id
+
             generated_token = ""
-            released_kv = False
             retry_count = 0
             retry = True
             completion_tokens = 0
@@ -646,8 +660,9 @@ async def _handle_completions(api: str, request: Request):
                         request_id=request_id,
                         max_retries=global_args.max_retries,
                         base_delay=global_args.retry_delay,
+                        prepare_retry=prepare_retry,
                     )
-                    async with aclosing(iter_response_frames(gen)) as frames:
+                    async with aclosing(iter_response_frames(gen, parser)) as frames:
                         async for frame in frames:
                             if frame.payload is None:
                                 if stream_flag:
@@ -687,9 +702,6 @@ async def _handle_completions(api: str, request: Request):
                                 else:
                                     req_data["prompt"] = origin_prompt + generated_token
                                 req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
-                                # The parent request id, unlike the pull-mode proxy, is
-                                # stable across a layerwise recompute round, so the
-                                # prefiller named below is the one that just failed.
                                 logger.info(
                                     "[PD-RECOMPUTE] request goes back to P: request_id=%s, prefiller=%s, "
                                     "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
@@ -702,6 +714,7 @@ async def _handle_completions(api: str, request: Request):
                                     previous_max_tokens,
                                     req_data["max_tokens"],
                                 )
+                                await prepare_retry()
                                 break
                             if retry_count > 0 and not stream_flag:
                                 if chat_flag:
@@ -799,6 +812,9 @@ async def dispatch_prefill_batch(
     expected_request_ids,
     params_by_request_id,
 ):
+    active = [rid for rid in expected_request_ids if not params_by_request_id[rid].get("skip_prefill")]
+    if not active:
+        return
     prefiller_score = proxy_state.calculate_prefill_scores(request_length)
     logger.debug("Request length: %s, Prefiller score: %s", request_length, prefiller_score)
     prefiller_idx = proxy_state.select_prefiller(prefiller_score)
@@ -806,19 +822,22 @@ async def dispatch_prefill_batch(
         prefiller = proxy_state.prefillers[prefiller_idx]
         # Remember which prefiller serves this attempt, so the recompute log can
         # name it when the decoder reports stop_reason="recomputed".
-        proxy_state.req_to_prefiller[parent_request_id] = f"{prefiller.host}:{prefiller.port}"
+        if parent_request_id in proxy_state.metaserver_expected_ids:
+            proxy_state.req_to_prefiller[parent_request_id] = f"{prefiller.host}:{prefiller.port}"
         req_data = copy.deepcopy(req_data)
-        if len(expected_request_ids) == 1:
-            req_data["kv_transfer_params"] = params_by_request_id[expected_request_ids[0]]
-        else:
-            # vLLM expands a completion prompt list into cmpl-<parent>-N child
-            # requests. Preserve the per-child D endpoint/cache metadata while
-            # issuing the original prompt list to P exactly once.
-            kv_transfer_params = copy.deepcopy(params_by_request_id[expected_request_ids[0]])
-            kv_transfer_params[BATCH_KV_TRANSFER_PARAMS] = {
-                request_id: params_by_request_id[request_id] for request_id in expected_request_ids
+        if len(active) != len(expected_request_ids):
+            req_data["prompt"] = [
+                prompt
+                for rid, prompt in zip(expected_request_ids, req_data["prompt"])
+                if not params_by_request_id[rid].get("skip_prefill")
+            ]
+        params = params_by_request_id[active[0]].copy()
+        if len(active) > 1:
+            # P renumbers the compact prompt list. Each value keeps its original D IDs.
+            params[BATCH_KV_TRANSFER_PARAMS] = {
+                get_api_request_id(api, parent_request_id, i): params_by_request_id[rid] for i, rid in enumerate(active)
             }
-            req_data["kv_transfer_params"] = kv_transfer_params
+        req_data["kv_transfer_params"] = params
         logger.debug("Using prefill prefiller.url=%r req_data=%r", prefiller.url, req_data)
         await send_request_to_service(
             prefiller.client,
@@ -838,18 +857,18 @@ async def dispatch_prefill_batch(
 async def metaserver(request: Request):
     kv_transfer_params = await request.json()
     request_id = kv_transfer_params.get("request_id")
-    request_record = proxy_state.req_data_dict.get(request_id)
-    if request_record is None:
-        raise HTTPException(status_code=404, detail=f"Unknown metaserver request_id: {request_id!r}")
-
-    req_data, request_length, api, parent_request_id = request_record
     async with proxy_state.metaserver_lock:
+        request_record = proxy_state.req_data_dict.get(request_id)
+        if request_record is None:
+            raise HTTPException(status_code=404, detail=f"Unknown metaserver request_id: {request_id!r}")
+        req_data, request_length, api, parent_request_id = request_record
         params_by_request_id = proxy_state.metaserver_params[parent_request_id]
-        params_by_request_id[request_id] = kv_transfer_params
+        params_by_request_id.setdefault(request_id, kv_transfer_params)
         expected_request_ids = proxy_state.metaserver_expected_ids[parent_request_id]
         dispatch_task = proxy_state.metaserver_dispatch_tasks.get(parent_request_id)
-        if dispatch_task is not None and dispatch_task.done():
-            if dispatch_task.cancelled() or dispatch_task.exception() is not None:
+        if dispatch_task is not None and dispatch_task.done() and not dispatch_task.cancelled():
+            # A connection failure before dispatch allows the same registration to retry.
+            if isinstance(dispatch_task.exception(), (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
                 dispatch_task = None
         if dispatch_task is None and all(
             expected_request_id in params_by_request_id for expected_request_id in expected_request_ids
@@ -869,9 +888,15 @@ async def metaserver(request: Request):
         ready_event = proxy_state.metaserver_ready_events[parent_request_id]
 
     if dispatch_task is None:
+        # V1 releases its bounded registration threads while the batch fills.
+        # Only a sender notification can complete a remote receive.
+        if kv_transfer_params.get("notify_local_prefill") or kv_transfer_params.get("skip_prefill"):
+            return {"status": "ok"}
         await ready_event.wait()
         async with proxy_state.metaserver_lock:
-            dispatch_task = proxy_state.metaserver_dispatch_tasks[parent_request_id]
+            dispatch_task = proxy_state.metaserver_dispatch_tasks.get(parent_request_id)
+            if dispatch_task is None:
+                raise HTTPException(status_code=404, detail="Registration batch has ended")
 
     try:
         await asyncio.shield(dispatch_task)

@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Scheduler-side contract shared by the two mooncake V1 connectors.
 
-The pull and layerwise schedulers duplicate no implementation: their five
-same-named public methods are all different bodies. Only the four methods the
-facade really calls (and that both classes implement) are declared abstract, so
-a subclass that forgets one fails at instantiation instead of at request time.
-request_finished_all_groups exists only on the layerwise scheduler and is
-therefore documented here, not declared abstract.
+The facade requires four operations. Each family owns its request lifecycle
+and block selection. Only layerwise exposes request_finished_all_groups.
 """
 
 from abc import ABC, abstractmethod
@@ -17,6 +13,11 @@ from vllm.v1.core.sched.output import SchedulerOutput
 
 class MooncakeConnectorSchedulerBase(ABC):
     """Request/scheduler contract used by the connector facade."""
+
+    @staticmethod
+    def _prompt_length(request) -> int:
+        # Embedding-only requests expose the length without a token ID buffer.
+        return request.num_prompt_tokens if request.prompt_token_ids is None else len(request.prompt_token_ids)
 
     @abstractmethod
     def get_num_new_matched_tokens(self, request, num_computed_tokens):

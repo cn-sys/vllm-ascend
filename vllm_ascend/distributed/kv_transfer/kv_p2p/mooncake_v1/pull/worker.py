@@ -60,17 +60,18 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.protocol impo
     RemotePortInfo,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.transport import string_to_int64_hash
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull import reformat as _pull_reformat
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull import transfer_plan
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.metadata import (
     GroupPull,
     MooncakeConnectorMetadata,
     ReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.reformat import group_skip_kv_reformat
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.threads import (
     KVCacheRecvingThread,
     KVCacheSendingThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import plan_mamba_group_pulls
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
@@ -96,6 +97,7 @@ KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
 
 
 class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
+    _recv_executor_shutdown: tuple[threading.Thread, list[BaseException]] | None = None
     _thread_label = "Mooncake"
     _shutdown_log_name = "MooncakeConnectorWorker"
     _ready_thread_failed_message = "KV Cache sending/receiving thread failed to start."
@@ -107,20 +109,24 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
     def _rollback_registration(self) -> None:
         self._rollback_registered_kv_buffer()
 
-    def _close_shutdown_resources(self) -> None:
+    def _close_shutdown_resources(self) -> bool:
         if self.kv_recv_thread is not None:
             try:
-                if not self._shutdown_recv_executor(self.kv_recv_thread.executor):
-                    self._startup_rollback_unsafe = True
-                    return
+                if isinstance(self.kv_recv_thread, threading.Thread) and self.kv_recv_thread.ident is None:
+                    # No submissions are possible before the receiver starts.
+                    # Thread creation itself may be the reason startup failed.
+                    self.kv_recv_thread.executor.shutdown(wait=True)
+                elif not self._shutdown_recv_executor(self.kv_recv_thread.executor):
+                    return False
             except Exception as error:
-                self._startup_rollback_unsafe = True
                 logger.warning("Failed to shutdown mooncake recv executor. error=%s. ", error)
-                return
+                return False
             try:
                 self.kv_recv_thread.remote_socket_pool.close()
             except Exception as error:
                 logger.warning("Failed to close mooncake remote socket pool. error=%s. ", error)
+                return False
+        return True
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig):
         self._get_prefill_decode_size(vllm_config)
@@ -219,7 +225,6 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
         self.kv_send_thread: KVCacheSendingThread | None = None
         self.kv_recv_thread: KVCacheRecvingThread | None = None
         # Idempotent shutdown state; see shutdown().
-        self._shutdown_complete = False
         self._shutdown_lock = threading.Lock()
 
         # Handshake metadata of this worker
@@ -247,30 +252,33 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
         ThreadPoolExecutor.shutdown(wait=True) blocks until every queued task
         finishes, so a native transfer stuck in the runtime would hang worker
         shutdown indefinitely. Run it in a daemon thread and bound the wait the
-        same way the transfer threads are joined: a timeout only warns.
+        same way the transfer threads are joined. Reuse that thread on retry
+        so a stuck native call cannot accumulate more shutdown threads.
         """
-        errors: list[BaseException] = []
+        if self._recv_executor_shutdown is None:
+            errors: list[BaseException] = []
 
-        def _shutdown() -> None:
-            try:
-                executor.shutdown(wait=True)
-            except Exception as error:
-                errors.append(error)
+            def _shutdown() -> None:
+                try:
+                    executor.shutdown(wait=True)
+                except BaseException as error:
+                    errors.append(error)
 
-        shutdown_thread = threading.Thread(
-            target=_shutdown,
-            daemon=True,
-            name="MooncakeRecvExecutorShutdown",
-        )
-        shutdown_thread.start()
+            shutdown_thread = threading.Thread(target=_shutdown, daemon=True, name="MooncakeRecvExecutorShutdown")
+            shutdown_thread.start()
+            self._recv_executor_shutdown = (shutdown_thread, errors)
+        else:
+            shutdown_thread, errors = self._recv_executor_shutdown
         shutdown_thread.join(timeout=SHUTDOWN_JOIN_TIMEOUT_SECONDS)
         if shutdown_thread.is_alive():
+            self._retry_shutdown_on_exit(shutdown_thread)
             logger.warning(
-                "Mooncake recv executor did not shut down within %.1f s; continuing shutdown. ",
+                "Mooncake recv executor did not shut down within %.1f s. Retaining transfer resources.",
                 SHUTDOWN_JOIN_TIMEOUT_SECONDS,
             )
             return False
         if errors:
+            self._recv_executor_shutdown = None
             logger.warning("Failed to shutdown mooncake recv executor. error=%s. ", errors[0])
             return False
         return True
@@ -422,10 +430,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
             spec.block_size,
         )
 
-    @staticmethod
-    def _group_skip_kv_reformat(group_spec: dict[str, Any]) -> bool:
-        # index_cache is key-only; never run K/V GQA transpose on it.
-        return group_spec.get("kv_cache_spec_type") == "AscendSFAIndexerCacheSpec"
+    _group_skip_kv_reformat = staticmethod(group_skip_kv_reformat)
 
     def _get_spec_total_num_kv_heads(self, spec: Any, layer_idx: int) -> int | None:
         # AscendSFAIndexerCacheSpec inherits MLAAttentionSpec for scheduler
@@ -691,15 +696,13 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
 
         return ptrs, lengths
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
-        """Register the KV Cache data."""
+    def _register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         self.use_mla = self.vllm_config.model_config.is_deepseek_mla
         self.use_sparse = hasattr(self.vllm_config.model_config.hf_text_config, "index_topk")
         self.enable_sfa_dcp_replicated_indexer = enable_sfa_dcp_replicated_indexer(self.vllm_config)
 
         self.num_blocks = self.kv_cache_config.num_blocks
         logger.info("num_blocks: %s", self.num_blocks)
-        self.kv_caches = kv_caches
         # Maps each KV cache group to its serialized group spec and physical
         # layer indices: {group_id: (group_spec, [layer_idx0, layer_idx1, ...])}.
         self.kv_group2layeridx = self._build_kv_group2layeridx()
@@ -754,94 +757,83 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
             register_regions = collect_storage_merged_register_regions(kv_caches)
 
         validate_register_region_count(register_regions)
-        # register_buffer returns False when the process-wide transfer
-        # engine is already registered (another connector or an earlier
-        # startup). Claiming only what this call registered keeps a startup
-        # rollback from unregistering memory owned by someone else.
-        try:
-            self._claim_kv_buffer_registration(register_regions)
+        self._claim_kv_buffer_registration(register_regions)
 
-            logger.debug(
-                "Mooncake register kv caches metadata: kv_group2layeridx=%s, kv_caches_base_addr=%s, "
-                "block_len_per_addr=%s, block_stride_per_addr=%s, block_shape_per_addr=%s, "
-                "block_size_scale=%s, ptrs=%s, lengths=%s",
-                self.kv_group2layeridx,
+        logger.debug(
+            "Mooncake register kv caches metadata: kv_group2layeridx=%s, kv_caches_base_addr=%s, "
+            "block_len_per_addr=%s, block_stride_per_addr=%s, block_shape_per_addr=%s, "
+            "block_size_scale=%s, ptrs=%s, lengths=%s",
+            self.kv_group2layeridx,
+            self.kv_caches_base_addr,
+            self.block_len_per_addr,
+            self.block_stride_per_addr,
+            self.block_shape_per_addr,
+            self.block_size_scale,
+            register_regions.ptrs,
+            register_regions.lengths,
+        )
+        # After KV Caches registered, start the sending or receiving thread.
+        metadata = MooncakeAgentMetadata(
+            engine_id=self.engine_id,
+            te_rpc_port=self.te_rpc_port,
+            kv_group2layeridx=self.kv_group2layeridx,
+            block_size=self.block_size,
+            kv_caches_base_addr=self.kv_caches_base_addr,
+            block_size_scale=self.block_size_scale,
+            num_blocks=self.num_blocks,
+            block_lens=self.block_len_per_addr,
+            block_strides=self.block_stride_per_addr,
+            local_ip=get_ip(),
+            handshake_port=self.handshake_port,
+        )
+        self.xfer_handshake_metadata = metadata
+
+        ready_event = threading.Event()
+        if self.kv_role == "kv_producer":
+            self.kv_send_thread = KVCacheSendingThread(
+                self.vllm_config,
+                self.tp_rank,
+                self._prefill_tp_size,
+                self.engine_id,
+                self.side_channel_host,
+                self.side_channel_port,
+                metadata,
+                ready_event,
+                self.kv_caches,
+                self.pcp_rank,
+            )
+        else:
+            self.kv_recv_thread = KVCacheRecvingThread(
+                self.tp_rank,
+                self.tp_size,
+                self._prefill_pp_size,
+                self.engine,
+                self.engine_id,
+                self.handshake_port,
+                self.side_channel_port,
                 self.kv_caches_base_addr,
                 self.block_len_per_addr,
                 self.block_stride_per_addr,
-                self.block_shape_per_addr,
+                self._is_hma_required,
+                ready_event,
+                self.vllm_config,
+                self.kv_caches,
+                self._prefill_pp_layer_partition,
+                self.kv_group2layeridx,
                 self.block_size_scale,
-                register_regions.ptrs,
-                register_regions.lengths,
+                use_request_level_recv_errors=self._use_request_level_recv_errors,
             )
-            # After KV Caches registered, start the sending or receiving thread.
-            metadata = MooncakeAgentMetadata(
-                engine_id=self.engine_id,
-                te_rpc_port=self.te_rpc_port,
-                kv_group2layeridx=self.kv_group2layeridx,
-                block_size=self.block_size,
-                kv_caches_base_addr=self.kv_caches_base_addr,
-                block_size_scale=self.block_size_scale,
-                num_blocks=self.num_blocks,
-                block_lens=self.block_len_per_addr,
-                block_strides=self.block_stride_per_addr,
-                local_ip=get_ip(),
-                handshake_port=self.handshake_port,
-            )
-            self.xfer_handshake_metadata = metadata
-
-            ready_event = threading.Event()
-            if self.kv_role == "kv_producer":
-                self.kv_send_thread = KVCacheSendingThread(
-                    self.vllm_config,
-                    self.tp_rank,
-                    self._prefill_tp_size,
-                    self.engine_id,
-                    self.side_channel_host,
-                    self.side_channel_port,
-                    metadata,
-                    ready_event,
-                    self.kv_caches,
-                    self.pcp_rank,
-                )
-                self.kv_send_thread.start()
-            else:
-                self.kv_recv_thread = KVCacheRecvingThread(
-                    self.tp_rank,
-                    self.tp_size,
-                    self._prefill_pp_size,
-                    self.engine,
-                    self.engine_id,
-                    self.handshake_port,
-                    self.side_channel_port,
-                    self.kv_caches_base_addr,
-                    self.block_len_per_addr,
-                    self.block_stride_per_addr,
-                    self._is_hma_required,
-                    ready_event,
-                    self.vllm_config,
-                    self.kv_caches,
-                    self._prefill_pp_layer_partition,
-                    self.kv_group2layeridx,
-                    self.block_size_scale,
-                    use_request_level_recv_errors=self._use_request_level_recv_errors,
-                )
-                self.kv_recv_thread.start()
-            thread = self.kv_send_thread if self.kv_role == "kv_producer" else self.kv_recv_thread
-            assert thread is not None
-            self._wait_until_ready(thread, ready_event)
-        except Exception:
-            # Stop the threads first: rollback unregisters native memory, which
-            # disconnects peers and must not race a live transfer thread.
-            self.shutdown()
-            self._rollback_registered_kv_buffer()
-            raise
+        thread = self.kv_send_thread if self.kv_role == "kv_producer" else self.kv_recv_thread
+        assert thread is not None
+        self._start_transfer_thread(thread)
+        self._wait_until_ready(thread, ready_event)
 
     def get_finished(self) -> tuple[set[str], set[str]]:
         results = self.get_transfer_results()
         return results.finished_sending, results.finished_recving
 
     def get_transfer_results(self) -> KVConnectorTransferResults:
+        self._raise_if_transfer_failed()
         done_sending = (
             self.kv_send_thread.get_and_clear_finished_requests(  # type: ignore[union-attr]
             )
@@ -1009,6 +1001,13 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
             raise ValueError("KV cache local block suffix exceeds the full block table.")
         end_token = meta.num_computed_tokens + meta.num_external_tokens
         remote_ids = meta.remote_block_ids[group_id]
+        remote_first_page = 0
+        if group_spec["kv_cache_spec_type"] == "SlidingWindowSpec":
+            # P exports only the live window tail, while D's full table
+            # retains null pages before the window. Rebase the absolute
+            # token positions on the first page P actually advertised.
+            remote_pages = getattr(meta, "num_prompt_blocks", 0) or math.ceil(end_token / remote_page_tokens)
+            remote_first_page = max(0, remote_pages - len(remote_ids))
         local_kernel_ids, remote_kernel_ids = [], []
         for offset, block_id in enumerate(local_ids):
             page_start = (first_block + offset) * local_page_tokens
@@ -1019,7 +1018,8 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
                 if token_start >= end_token:
                     break
                 remote_page, remote_offset = divmod(token_start, remote_page_tokens)
-                if remote_page >= len(remote_ids):
+                remote_page -= remote_first_page
+                if not 0 <= remote_page < len(remote_ids):
                     raise ValueError("Insufficient remote KV blocks for PD transfer.")
                 local_kernel_ids.append(block_id * local_scale + kernel_offset)
                 remote_kernel_ids.append(remote_ids[remote_page] * remote_scale + remote_offset // kernel_size)
@@ -1580,6 +1580,12 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
         """Start loading KV blocks from remote engine."""
+        if self.kv_send_thread is not None:
+            # P already freed these blocks. Reporting finished_sending would
+            # ask the scheduler to free the same request a second time.
+            for req_id in metadata.discarded_sends:
+                self.kv_send_thread.task_tracker.update_done_task_count(req_id, report_completion=False)
+
         for req_id in metadata.reqs_in_batch:
             if self.kv_send_thread is not None:
                 self.kv_send_thread.task_tracker.add_req_to_process(req_id)
@@ -1667,6 +1673,25 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
                             if self.kv_group2layeridx[pull.group_id][0]["kv_cache_spec_type"]
                             != "AscendSFAIndexerCacheSpec"
                         ]
+                    planning_error = None
+                    try:
+                        group_pulls = plan_mamba_group_pulls(
+                            group_pulls,
+                            self.kv_group2layeridx,
+                            local_block_ids_list[shard_idx],
+                            remote_block_ids_list[shard_idx],
+                            block_size_scale=self.block_size_scale,
+                            mamba_cache_mode=self.vllm_config.cache_config.mamba_cache_mode,
+                            num_speculative_tokens=(
+                                self.vllm_config.speculative_config.num_speculative_tokens
+                                if self.vllm_config.speculative_config is not None
+                                else 0
+                            ),
+                        )
+                    except Exception as error:
+                        # Keep invalid metadata inside the per-request failure
+                        # boundary, including completion and P-side cleanup.
+                        planning_error = str(error)
                     self.kv_recv_thread.add_request(
                         request_id=req_id,
                         remote_request_id=remote_req_id,
@@ -1687,6 +1712,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
                         local_block_ids_replicate_k=local_block_ids_replicate_k_for_port,
                         remote_block_ids_replicate_k=remote_block_ids_replicate_k_for_port,
                         awaiting_kvs=meta.num_external_tokens > 0,
+                        planning_error=planning_error,
                     )
 
         if self.kv_send_thread is not None and self.dcp_size == 1:
@@ -1829,6 +1855,3 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
             get_tp_num_need_pulls=self._get_tp_num_need_pulls,
             get_remote_tp_ranks=self._get_remote_tp_ranks,
         )
-
-
-_pull_reformat.MooncakeConnectorWorker = MooncakeConnectorWorker

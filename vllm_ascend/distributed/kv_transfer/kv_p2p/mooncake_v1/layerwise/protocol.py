@@ -1,4 +1,3 @@
-# mypy: ignore-errors
 # SPDX-License-Identifier: Apache-2.0
 """Protocol records shared by the layerwise mooncake V1 worker and threads.
 
@@ -16,6 +15,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadat
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.protocol import LayerMetadata
 
+# Legacy notifications identify an external request; new peers also carry the
+# decoder's unique internal request ID. Keep the distinction explicit locally.
+ReceiveRequestId = str | tuple[str, str]
+
 
 @dataclass
 class ReqMeta:
@@ -23,7 +26,7 @@ class ReqMeta:
     token_ids: list[int] | None
     # Not None if layer-wise is disabled
     remote_block_ids: list[list[int]]
-    remote_block_size: list[list[int]]
+    remote_block_size: list[int]
     remote_engine_id: str | None
     remote_host: str | None
     remote_port: int | None
@@ -40,6 +43,18 @@ class ReqMeta:
     local_computed_tokens: int = 0
     local_transed_tokens: int = 0
     do_virtual: bool = False
+    # Populated by worker planning; retain complete block tables above.
+    mamba_state_blocks: dict[int, tuple[int, int]] = field(default_factory=dict)
+    planning_error: str | None = None
+    remote_request_id: str | None = None
+    # Filtering locally cached prompts can renumber the producer's children.
+    remote_external_request_id: str | None = None
+    # Every producer shard sends its Mamba state, including ranks that
+    # do not participate in the last attention layer.
+    completion_group_idx: int | None = None
+    # Number of P kernel blocks represented by a logical D page. The
+    # receiver's actual kernel layout is learned later in the handshake.
+    remote_block_id_scale: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -64,6 +79,7 @@ class SendTask:
     group_block_table: list[torch.Tensor | None] | None = None
     group_block_len_tensor: list[torch.Tensor | None] | None = None
     group_seq_start_tensor: list[torch.Tensor | None] | None = None
+    completion_only: dict[str, ReqMeta] = field(default_factory=dict)
 
 
 @dataclass
@@ -107,6 +123,9 @@ class MooncakeLayerwiseConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.requests: dict[str, ReqMeta] = {}
         self.send_task: SendTask = SendTask()
+        # Internal request ID -> definitely not dispatched. False requires
+        # a real producer terminal notification before blocks can be freed.
+        self.metaserver_errors: dict[str, bool] = {}
 
     def add_new_req(
         self,
@@ -134,13 +153,15 @@ class MooncakeLayerwiseConnectorMetadata(KVConnectorMetadata):
             remote_tp_size=kv_transfer_params.get("remote_tp_size"),
             remote_pcp_size=kv_transfer_params.get("remote_pcp_size"),
             remote_dcp_size=kv_transfer_params.get("remote_dcp_size"),
-            do_virtual=kv_transfer_params.get("do_virtual"),
+            do_virtual=kv_transfer_params.get("do_virtual", False),
             chunk_finish=chunk_finish,
             remote_cache_tokens=remote_cache_tokens,
             local_computed_tokens=local_computed_tokens,
             prompt_len=prompt_len,
             local_transed_tokens=local_transed_tokens,
             trans_count=[],
+            remote_request_id=kv_transfer_params.get("remote_request_id"),
+            remote_external_request_id=kv_transfer_params.get("request_id"),
         )
 
 

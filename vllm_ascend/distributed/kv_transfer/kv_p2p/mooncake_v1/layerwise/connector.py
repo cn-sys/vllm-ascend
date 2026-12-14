@@ -8,6 +8,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorTransferResults,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -22,12 +23,13 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.worker imp
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backend import AttentionMetadata
+    from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
     from vllm.v1.worker.gpu_model_runner import ForwardContext  # type: ignore[import-not-found]
 
 
 class MooncakeLayerwiseConnector(MooncakeConnectorBase):
-    """Layerwise facade; the six shared delegations live in the base class."""
+    """Layerwise facade for scheduler and worker hooks."""
 
     requires_full_blocks_on_update_after_alloc = True
     supports_layerwise_buffer_reuse = True
@@ -54,13 +56,13 @@ class MooncakeLayerwiseConnector(MooncakeConnectorBase):
 
     def shutdown(self) -> None:
         """Idempotent connector shutdown; delegates to scheduler and/or worker side."""
-        if getattr(self, "_shutdown_complete", False):
+        if self._shutdown_complete and (self.connector_worker is None or self.connector_worker.shutdown_complete):
             return
-        self._shutdown_complete = True
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()
         if self.connector_worker is not None:
             self.connector_worker.shutdown()
+        self._shutdown_complete = self.connector_worker is None or self.connector_worker.shutdown_complete
 
     def request_finished(
         self,
@@ -78,10 +80,17 @@ class MooncakeLayerwiseConnector(MooncakeConnectorBase):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.request_finished_all_groups(request, block_ids)
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
-        """Get the block ids that have load errors."""
+    def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         assert self.connector_worker is not None
-        return self.connector_worker.get_block_ids_with_load_errors()
+        return self.connector_worker.get_finished(finished_req_ids)
+
+    def get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorTransferResults:
+        assert self.connector_worker is not None
+        return self.connector_worker.get_transfer_results(finished_req_ids)
+
+    def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.update_connector_output(connector_output)
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
@@ -127,5 +136,6 @@ class MooncakeLayerwiseConnector(MooncakeConnectorBase):
         self.connector_worker.save_kv_layer(layer_name, kv_layer, attn_metadata, self._connector_metadata)
 
     def wait_for_save(self):
-        """MooncakeLayerwiseConnector does not save explicitly."""
-        pass
+        """Finish source reads before the runner returns this step's output."""
+        assert self.connector_worker is not None
+        self.connector_worker.wait_for_save()

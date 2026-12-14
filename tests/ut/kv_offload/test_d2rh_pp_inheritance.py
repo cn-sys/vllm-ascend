@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """D2RH owns its extensions without changing the generic V1 connector."""
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -66,6 +67,7 @@ def make_worker(worker_cls, role):
     worker._prefill_pp_layer_partition = None
     worker.remote_local_block_map = {}
     worker.d2rh_thread = None
+    worker._shutdown_lock = threading.Lock()
     worker._registered_kv_buffers = []
     # Two groups own different cache components at physical layer 22;
     # retain sparse metadata indices and do not deduplicate storage aliases.

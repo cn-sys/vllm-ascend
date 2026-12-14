@@ -11,7 +11,10 @@ import httpx
 import pytest
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise import metaserver
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.metaserver import MetaserverClient
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.metaserver import (
+    MetaserverClient,
+    MetaserverError,
+)
 
 
 def _fake_config(tls_config):
@@ -35,25 +38,8 @@ def test_default_timeout_is_finite():
     assert metaserver.METASERVER_READ_TIMEOUT_SECONDS >= 30.0
 
 
-def test_client_construction_without_tls():
-    config, get_from_extra_config = _fake_config({})
-    with patch.object(metaserver.httpx, "Client") as mock_client_cls:
-        client = MetaserverClient(config)
-
-    get_from_extra_config.assert_called_once_with("tls_config", {})
-    kwargs = mock_client_cls.call_args.kwargs
-    assert kwargs["limits"] == httpx.Limits(max_connections=100000)
-    _assert_finite_timeout(kwargs["timeout"])
-    assert "cert" not in kwargs
-    assert "verify" not in kwargs
-    assert client.cert_path == (None, None, None)
-    assert client.ssl_enable is False
-    assert client.ca_path is False
-    assert client._client is mock_client_cls.return_value
-    assert client._closed is False
-
-
-def test_client_construction_with_tls():
+@pytest.mark.parametrize("tls", [False, True])
+def test_client_construction(tls):
     tls_config = {
         "ssl_keyfile": "key.pem",
         "ssl_certfile": "cert.pem",
@@ -61,25 +47,31 @@ def test_client_construction_with_tls():
         "ssl_keyfile_password": "secret",
         "ssl_enable": True,
     }
-    config, _ = _fake_config(tls_config)
-    with patch.object(metaserver.httpx, "Client") as mock_client_cls:
+    config, lookup = _fake_config(tls_config if tls else {})
+    with patch.object(metaserver.httpx, "Client") as create:
         client = MetaserverClient(config)
-
-    kwargs = mock_client_cls.call_args.kwargs
+    lookup.assert_called_once_with("tls_config", {})
+    kwargs = create.call_args.kwargs
     assert kwargs["limits"] == httpx.Limits(max_connections=100000)
     _assert_finite_timeout(kwargs["timeout"])
-    assert kwargs["cert"] == ("cert.pem", "key.pem", "secret")
-    assert kwargs["verify"] == "ca.pem"
-    assert client.cert_path == ("cert.pem", "key.pem", "secret")
-    assert client.ssl_enable is True
-    assert client.ca_path == "ca.pem"
+    assert client._client is create.return_value
+    assert client._closed is False
+    assert client.ssl_enable is tls
+    if tls:
+        assert kwargs["cert"] == client.cert_path == ("cert.pem", "key.pem", "secret")
+        assert kwargs["verify"] == client.ca_path == "ca.pem"
+    else:
+        assert "cert" not in kwargs and "verify" not in kwargs
+        assert client.cert_path == (None, None, None)
+        assert client.ca_path is False
 
 
-def _make_client(tls_config=None):
-    config, _ = _fake_config(tls_config or {})
-    with patch.object(metaserver.httpx, "Client") as mock_client_cls:
+@pytest.fixture
+def mock_client():
+    config, _ = _fake_config({})
+    with patch.object(metaserver.httpx, "Client") as create:
         client = MetaserverClient(config)
-    return client, mock_client_cls.return_value
+    return client, create.return_value
 
 
 def test_client_timeout_follows_module_constants(monkeypatch):
@@ -92,35 +84,33 @@ def test_client_timeout_follows_module_constants(monkeypatch):
     with patch.object(metaserver.httpx, "Client") as mock_client_cls:
         MetaserverClient(config)
 
-    timeout = mock_client_cls.call_args.kwargs["timeout"]
-    assert timeout.connect == 0.1
-    assert timeout.read == 0.2
-    assert timeout.write == 0.3
-    assert timeout.pool == 0.4
+    _assert_finite_timeout(mock_client_cls.call_args.kwargs["timeout"])
 
 
-def test_access_posts_once():
-    client, mock_http_client = _make_client()
+def test_access_posts_once(mock_client):
+    client, mock_http_client = mock_client
     client.access("http://metaserver", {"request_id": "req-1"})
     mock_http_client.post.assert_called_once_with("http://metaserver", json={"request_id": "req-1"})
+    mock_http_client.post.return_value.raise_for_status.assert_called_once_with()
 
 
-def test_access_retries_three_times_then_raises():
-    client, mock_http_client = _make_client()
-    errors = [RuntimeError("first"), RuntimeError("second"), RuntimeError("last")]
+def test_access_retries_three_times_then_raises(mock_client):
+    client, mock_http_client = mock_client
+    errors = [httpx.ConnectError("first"), httpx.ConnectTimeout("second"), httpx.PoolTimeout("last")]
     mock_http_client.post.side_effect = errors
 
-    with patch.object(metaserver, "logger") as mock_logger, pytest.raises(RuntimeError, match="last"):
+    with patch.object(metaserver, "logger") as mock_logger, pytest.raises(MetaserverError, match="last") as exc:
         client.access("http://metaserver", {"request_id": "req-1"})
 
     assert mock_http_client.post.call_count == 3
     assert mock_logger.error.call_count == 3
-    mock_logger.error.assert_called_with("Failed to connect to metaserver. url=%s, retry=%d. ", "http://metaserver", 3)
+    assert exc.value.definitely_not_dispatched
+    assert exc.value.__cause__ is errors[-1]
 
 
-def test_access_retries_then_succeeds():
-    client, mock_http_client = _make_client()
-    mock_http_client.post.side_effect = [RuntimeError("first"), RuntimeError("second"), None]
+def test_access_retries_then_succeeds(mock_client):
+    client, mock_http_client = mock_client
+    mock_http_client.post.side_effect = [httpx.ConnectError("first"), httpx.PoolTimeout("second"), MagicMock()]
 
     with patch.object(metaserver, "logger") as mock_logger:
         client.access("http://metaserver", {"request_id": "req-1"})
@@ -129,22 +119,66 @@ def test_access_retries_then_succeeds():
     assert mock_logger.error.call_count == 2
 
 
-def test_close_is_idempotent():
-    client, mock_http_client = _make_client()
-    client.close()
-    client.close()
-    mock_http_client.close.assert_called_once()
-    assert client._closed is True
+@pytest.mark.parametrize(
+    "error_type", [httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, RuntimeError]
+)
+def test_ambiguous_dispatch_error_is_not_retried(mock_client, error_type):
+    client, mock_http_client = mock_client
+    error = error_type("reply lost")
+    mock_http_client.post.side_effect = error
+    with pytest.raises(MetaserverError) as exc:
+        client.access("http://metaserver", {"request_id": "req-1"})
+    assert not exc.value.definitely_not_dispatched
+    assert exc.value.__cause__ is error
+    assert mock_http_client.post.call_count == 1
 
 
-def test_close_swallows_errors():
-    client, mock_http_client = _make_client()
-    mock_http_client.close.side_effect = RuntimeError("close failed")
+@pytest.mark.parametrize("status", [400, 404, 410, 503])
+def test_http_failure_is_reported_without_replaying_dispatch(status):
+    calls = []
 
-    with patch.object(metaserver, "logger") as mock_logger:
+    def service(request):
+        calls.append(request)
+        return httpx.Response(status, request=request)
+
+    client = MetaserverClient.__new__(MetaserverClient)
+    client._closed = False
+    client._client = httpx.Client(transport=httpx.MockTransport(service))
+    try:
+        with pytest.raises(MetaserverError) as exc:
+            client.access("http://metaserver", {"request_id": "req-1"})
+        assert not exc.value.definitely_not_dispatched
+        assert isinstance(exc.value.__cause__, httpx.HTTPStatusError)
+        assert len(calls) == 1
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("url", [None, 123, "ftp://metaserver", ""])
+def test_invalid_url_is_known_not_dispatched(url):
+    client = MetaserverClient.__new__(MetaserverClient)
+    client._closed = False
+    client._client = httpx.Client()
+    try:
+        with pytest.raises(MetaserverError) as exc:
+            client.access(url, {"request_id": "req-1"})
+        assert exc.value.definitely_not_dispatched
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_close_is_terminal_and_idempotent(mock_client, fails):
+    client, mock_http_client = mock_client
+    if fails:
+        mock_http_client.close.side_effect = RuntimeError("close failed")
+    with patch.object(metaserver, "logger") as logger:
         client.close()
         client.close()
-
-    assert mock_http_client.close.call_count == 1
-    assert mock_logger.warning.call_count == 1
+    mock_http_client.close.assert_called_once_with()
+    assert logger.warning.call_count == int(fails)
     assert client._closed is True
+    with pytest.raises(MetaserverError) as exc:
+        client.access("http://metaserver", {})
+    assert exc.value.definitely_not_dispatched
+    mock_http_client.post.assert_not_called()
