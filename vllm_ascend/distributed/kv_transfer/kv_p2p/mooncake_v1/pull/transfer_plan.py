@@ -21,7 +21,7 @@ SFA debug line. ``ReqMeta``/``BlockIds``/``RemotePortInfo`` are type-only import
 
 import math
 import random
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -131,6 +131,13 @@ def cp_group_meta(
     return cp_group_meta
 
 
+def _prefill_shard_ranks(local_cp_rank: int, local_cp_size: int, remote_cp_size: int, r_blk: int) -> list[int]:
+    """Select P ranks for a D rank in the same order as the cached handshake ports."""
+    # Each D block spans r_blk consecutive P blocks before round-robin distribution.
+    stride = min(local_cp_size, remote_cp_size)
+    return [rank for rank in range(remote_cp_size) if (rank // r_blk - local_cp_rank) % stride == 0]
+
+
 def local_remote_block_port_mappings(
     *,
     num_key_value_heads: int,
@@ -196,15 +203,8 @@ def local_remote_block_port_mappings(
                     select_cp_groups_id + 1 if select_cp_groups_id + 1 < len(p_cp_groups) else 0
                 )
                 for d_idx, d_port in enumerate(d_cp_group):
-                    if d_port not in local_remote_block_port_mappings:
-                        local_remote_block_port_mappings[d_port] = []
-                    p_port_remote_list = []
-                    for p_idx, p_port in enumerate(p_cp_group):
-                        # When Bd == Bp, r_blk = 1, which degenerates to the original `p_idx % Lcp` rule.
-                        # When Bd = r * Bp, all blocks of P CP rank q are mapped to D rank `(q // r) % Lcp`.
-                        if (p_idx // r_blk - d_idx) % min(len(d_cp_group), len(p_cp_group)) == 0:
-                            p_port_remote_list.append(p_port)
-                    local_remote_block_port_mappings[d_port].append(p_port_remote_list)
+                    ranks = _prefill_shard_ranks(d_idx, len(d_cp_group), len(p_cp_group), r_blk)
+                    local_remote_block_port_mappings.setdefault(d_port, []).append([p_cp_group[i] for i in ranks])
 
     return p_node_cp_group_meta, d_node_cp_group_meta, local_remote_block_port_mappings
 
@@ -409,6 +409,37 @@ def group_kernel_params(
     return group_kernel_params
 
 
+def dcp_shard_sources(
+    *,
+    port_mapping: list[list[int]],
+    local_cp_rank: int,
+    local_cp_size: int,
+    remote_cp_size: int,
+    r_blk: int,
+    num_prompt_blocks: int,
+) -> tuple[list[int], list[list[int]]]:
+    """Return prefill ranks and their ports, with the partial prompt block last."""
+    ranks = _prefill_shard_ranks(local_cp_rank, local_cp_size, remote_cp_size, r_blk)
+    # Transpose the cached head-by-shard mapping into request-owned port lists.
+    ports = [[row[i] for row in port_mapping] for i in range(len(port_mapping[0]))]
+    last_rank = (num_prompt_blocks - 1) % remote_cp_size
+    if last_rank in ranks:
+        index = ranks.index(last_rank)
+        ranks.append(ranks.pop(index))
+        ports.append(ports.pop(index))
+    return ranks, ports
+
+
+def _group_pull(group_id: int, tp_offset: int, num_pulls: int, pp_rank: int) -> GroupPull:
+    return GroupPull(
+        group_id=group_id,
+        remote_tp_offset=tp_offset,
+        num_group_pulls=num_pulls,
+        prefill_pp_rank=pp_rank,
+        is_group_transfer_end=tp_offset == num_pulls - 1,
+    )
+
+
 def dcp_shard_pulls(
     *,
     remote_handshake_port_list: list[list[int]],
@@ -438,60 +469,30 @@ def dcp_shard_pulls(
             continue
         num_pulls = get_attention_group_num_need_pulls(spec, prefill_tp_size)
         for rank_idx, rank in enumerate(get_attention_group_remote_rank(req_id, spec, prefill_tp_size)):
-            rank_group_pulls[rank].append(
-                GroupPull(
-                    group_id=group_id,
-                    remote_tp_offset=rank_idx % num_pulls,
-                    num_group_pulls=num_pulls,
-                    prefill_pp_rank=rank_idx // num_pulls,
-                    is_group_transfer_end=rank_idx % num_pulls == num_pulls - 1,
-                )
-            )
-    transferred_ranks: set[int] = set()
+            pp_rank, tp_offset = divmod(rank_idx, num_pulls)
+            rank_group_pulls[rank].append(_group_pull(group_id, tp_offset, num_pulls, pp_rank))
     num_shards = len(remote_handshake_port_list)
     result = []
     for shard_idx, ports in enumerate(remote_handshake_port_list):
         is_final = shard_idx == num_shards - 1
         shard_pulls = []
         for port_idx, port in enumerate(ports):
-            pulls = []
             port_tp = (port - remote_base_port) % prefill_tp_size
             pp_rank = (port - remote_base_port) // (prefill_tp_size * remote_pcp_size)
             source_rank = pp_rank * prefill_tp_size + port_tp
-            if source_rank not in transferred_ranks:
-                pulls.extend(rank_group_pulls.get(source_rank, []))
-                transferred_ranks.add(source_rank)
-            # Sharded attention uses the leading ports selected for each DCP shard.
+            # Replicated groups transfer once, even when several shards share a source.
+            pulls = rank_group_pulls.pop(source_rank, [])
             if port_idx < attn_num:
-                pulls += [
-                    GroupPull(
-                        group_id=g,
-                        remote_tp_offset=port_idx,
-                        num_group_pulls=attn_num,
-                        prefill_pp_rank=pp_rank,
-                        is_group_transfer_end=port_idx == attn_num - 1,
-                    )
-                    for g in attn_gids
-                ]
-            # Transfer Mamba state only on the final DCP shard, using the port's TP rank to derive its offset.
+                pulls.extend(_group_pull(g, port_idx, attn_num, pp_rank) for g in attn_gids)
+            # Only the last shard carries Mamba state.
             if is_final:
                 m_off = port_tp - tp_rank * mamba_num
                 if 0 <= m_off < mamba_num:
-                    pulls += [
-                        GroupPull(
-                            group_id=g,
-                            remote_tp_offset=m_off,
-                            num_group_pulls=mamba_num,
-                            prefill_pp_rank=pp_rank,
-                            is_group_transfer_end=m_off == mamba_num - 1,
-                        )
-                        for g in mamba_gids
-                    ]
+                    pulls.extend(_group_pull(g, m_off, mamba_num, pp_rank) for g in mamba_gids)
             shard_pulls.append(pulls)
         result.append(shard_pulls)
-    missing_ranks = rank_group_pulls.keys() - transferred_ranks
-    if missing_ranks:
-        raise ValueError(f"KV group TP sources are absent from the DCP transfer plan: {sorted(missing_ranks)}")
+    if rank_group_pulls:
+        raise ValueError(f"KV group TP sources are absent from the DCP transfer plan: {sorted(rank_group_pulls)}")
     return result
 
 
@@ -554,40 +555,20 @@ def group_pulls_metadata(
     tp_num_need_pulls = get_tp_num_need_pulls(prefill_tp_size)
     group_ids = [group_id for group_id, (_, layer_indices) in kv_group2layeridx.items() if layer_indices]
 
-    def make_group_pulls(remote_tp_offset: int, prefill_pp_rank: int) -> list[GroupPull]:
-        return [
-            GroupPull(
-                group_id=group_id,
-                remote_tp_offset=remote_tp_offset,
-                num_group_pulls=tp_num_need_pulls,
-                prefill_pp_rank=prefill_pp_rank,
-                is_group_transfer_end=remote_tp_offset == tp_num_need_pulls - 1,
-            )
-            for group_id in group_ids
-        ]
-
     group_pulls_list = []
     for shard_idx, remote_ports in enumerate(remote_handshake_port_list):
-        if len(remote_ports) == 1:
-            remote_tp_offsets = [shard_idx % tp_num_need_pulls]
-            prefill_pp_ranks = [
-                ((remote_ports[0] - remote_base_port) % (prefill_tp_size * prefill_pp_size)) // prefill_tp_size
-            ]
-        else:
+        single_port = len(remote_ports) == 1
+        if not single_port:
             assert len(remote_ports) % tp_num_need_pulls == 0, (
                 f"tp_num_need_pulls: {tp_num_need_pulls}, remote_ports: {remote_ports}"
             )
-            remote_tp_offsets = [rank_idx % tp_num_need_pulls for rank_idx in range(len(remote_ports))]
-            prefill_pp_ranks = [
-                ((remote_port - remote_base_port) % (prefill_tp_size * prefill_pp_size)) // prefill_tp_size
-                for remote_port in remote_ports
-            ]
-        group_pulls_list.append(
-            [
-                make_group_pulls(remote_tp_offset, prefill_pp_rank)
-                for remote_tp_offset, prefill_pp_rank in zip(remote_tp_offsets, prefill_pp_ranks)
-            ]
-        )
+        shard_pulls = []
+        for port_idx, port in enumerate(remote_ports):
+            # Single-port shards distribute TP pulls across shards instead of ports.
+            tp_offset = (shard_idx if single_port else port_idx) % tp_num_need_pulls
+            pp_rank = ((port - remote_base_port) % (prefill_tp_size * prefill_pp_size)) // prefill_tp_size
+            shard_pulls.append([_group_pull(g, tp_offset, tp_num_need_pulls, pp_rank) for g in group_ids])
+        group_pulls_list.append(shard_pulls)
     return group_pulls_list
 
 
@@ -607,7 +588,7 @@ def hybrid_remote_rank_group_pulls(
     if tp_rank is None:
         tp_rank = default_tp_rank
 
-    rank_group_pulls: OrderedDict[int, list[GroupPull]] = OrderedDict()
+    rank_group_pulls: dict[int, list[GroupPull]] = defaultdict(list)
     has_mamba_group = any(
         layer_indices and group_spec["kv_cache_spec_type"] == "MambaSpec"
         for group_spec, layer_indices in kv_group2layeridx.values()
@@ -620,9 +601,6 @@ def hybrid_remote_rank_group_pulls(
             )
         mamba_num_group_pulls = prefill_tp_size // tp_size
 
-    def add_group_pull(remote_rank: int, group_pull: GroupPull) -> None:
-        rank_group_pulls.setdefault(remote_rank, []).append(group_pull)
-
     for group_id, (group_spec, layer_indices) in kv_group2layeridx.items():
         if not layer_indices:
             continue
@@ -634,15 +612,8 @@ def hybrid_remote_rank_group_pulls(
                 local_tp_offset = tp_rank * num_group_pulls
                 for remote_tp_offset in range(num_group_pulls):
                     remote_rank = pp_rank_offset + local_tp_offset + remote_tp_offset
-                    add_group_pull(
-                        remote_rank,
-                        GroupPull(
-                            group_id=group_id,
-                            remote_tp_offset=remote_tp_offset,
-                            num_group_pulls=num_group_pulls,
-                            prefill_pp_rank=pp_rank,
-                            is_group_transfer_end=remote_tp_offset == num_group_pulls - 1,
-                        ),
+                    rank_group_pulls[remote_rank].append(
+                        _group_pull(group_id, remote_tp_offset, num_group_pulls, pp_rank)
                     )
             continue
 
@@ -674,17 +645,8 @@ def hybrid_remote_rank_group_pulls(
             f"and prefill pp size({prefill_pp_size})."
         )
         for rank_idx, remote_rank in enumerate(chosen_rank_list):
-            prefill_pp_rank = rank_idx // num_group_pulls
-            add_group_pull(
-                remote_rank,
-                GroupPull(
-                    group_id=group_id,
-                    remote_tp_offset=rank_idx % num_group_pulls,
-                    num_group_pulls=num_group_pulls,
-                    prefill_pp_rank=prefill_pp_rank,
-                    is_group_transfer_end=rank_idx % num_group_pulls == num_group_pulls - 1,
-                ),
-            )
+            pp_rank, tp_offset = divmod(rank_idx, num_group_pulls)
+            rank_group_pulls[remote_rank].append(_group_pull(group_id, tp_offset, num_group_pulls, pp_rank))
 
     return list(rank_group_pulls), dict(rank_group_pulls)
 

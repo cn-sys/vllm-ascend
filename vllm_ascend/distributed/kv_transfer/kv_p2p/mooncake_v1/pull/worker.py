@@ -61,6 +61,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.protocol impo
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.transport import string_to_int64_hash
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull import reformat as _pull_reformat
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull import transfer_plan
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.metadata import (
     GroupPull,
     MooncakeConnectorMetadata,
@@ -69,51 +70,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.metadata import
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.threads import (
     KVCacheRecvingThread,
     KVCacheSendingThread,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    context_parallel_parameters_check as pull_context_parallel_parameters_check,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    cp_group_meta as pull_cp_group_meta,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    dcp_shard_pulls as pull_dcp_shard_pulls,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    group_kernel_params as pull_group_kernel_params,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    group_pulls_metadata as pull_group_pulls_metadata,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    hybrid_remote_rank_group_pulls as pull_hybrid_remote_rank_group_pulls,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    kernel_block_scale as pull_kernel_block_scale,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    kv_head_groups as pull_kv_head_groups,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    local_remote_block_port_mappings as pull_local_remote_block_port_mappings,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    local_remote_cp_params as pull_local_remote_cp_params,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    remote_host_info_by_port as pull_remote_host_info_by_port,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    remote_port_send_num as pull_remote_port_send_num,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    remote_ranks_for_req as pull_remote_ranks_for_req,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    set_hma_shared_port as pull_set_hma_shared_port,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan import (
-    sfa_replicate_k_block_ids as pull_sfa_replicate_k_block_ids,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -1018,7 +974,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
 
     def _get_kernel_block_scale(self, layer_indices: list[int]) -> int:
         """Delegate kernel block scale computation to ``transfer_plan.kernel_block_scale``."""
-        return pull_kernel_block_scale(layer_indices=layer_indices, block_size_scale=self.block_size_scale)
+        return transfer_plan.kernel_block_scale(layer_indices=layer_indices, block_size_scale=self.block_size_scale)
 
     def _get_kernel_block_ids(
         self, layer_indices: list[int], meta: ReqMeta, group_idx: int, group_spec: dict[str, Any]
@@ -1071,7 +1027,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
 
     def _get_group_kernel_params(self, remote_block_size):
         """Delegate kernel-expansion params computation to ``transfer_plan.group_kernel_params``."""
-        return pull_group_kernel_params(
+        return transfer_plan.group_kernel_params(
             kv_group2layeridx=self.kv_group2layeridx,
             block_size=self.block_size,
             block_size_scale=self.block_size_scale,
@@ -1080,7 +1036,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
 
     def _get_local_remote_cp_params(self, meta: ReqMeta):
         """Delegate CP geometry resolution to ``transfer_plan.local_remote_cp_params``."""
-        return pull_local_remote_cp_params(
+        return transfer_plan.local_remote_cp_params(
             remote_block_size=meta.remote_block_size,
             block_size=self.block_size,
             dcp_rank=self.dcp_rank,
@@ -1088,15 +1044,17 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
             remote_dcp_size=meta.remote_dcp_size,
         )
 
-    def _get_decode_only_dcp_metadata(
+    def _get_unsharded_prefill_metadata(
         self,
         req_id: str,
         meta: ReqMeta,
         prefill_tp_size: int,
     ) -> tuple[list[list[int]], list[BlockIds], list[BlockIds]]:
-        assert (meta.remote_block_size or self.block_size) == self.block_size, (
-            "Decode-only DCP requires equal P/D block sizes."
-        )
+        """Choose a single PCP replica, then slice its KV only for decode-side DCP."""
+        if self.dcp_size > 1:
+            assert (meta.remote_block_size or self.block_size) == self.block_size, (
+                "Decode-only DCP requires equal P/D block sizes."
+            )
         if self._is_hma_required or any(
             is_dcp_replicated_attention_group(spec) for spec, _ in self.kv_group2layeridx.values()
         ):
@@ -1118,13 +1076,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
             spec_type = group_spec["kv_cache_spec_type"]
             group_id = self._get_kv_cache_group_id(group_idx, group_spec)
             block_id_idx = group_idx if use_transfer_group_block_ids else group_id
-            if spec_type == "MambaSpec":
-                # KDA keeps the full sequence state for this TP rank's heads.
-                local_block_ids[block_id_idx], remote_block_ids[block_id_idx] = self._get_kernel_block_ids(
-                    layer_indices, meta, group_idx, group_spec
-                )
-                continue
-            if is_dcp_replicated_attention_group(group_spec):
+            if self.dcp_size == 1 or spec_type == "MambaSpec" or is_dcp_replicated_attention_group(group_spec):
                 local_block_ids[block_id_idx], remote_block_ids[block_id_idx] = self._get_kernel_block_ids(
                     layer_indices, meta, group_idx, group_spec
                 )
@@ -1155,6 +1107,52 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
                 [remote_blocks[block] for block in global_blocks], scale
             )
         return remote_handshake_port_list, [tuple(local_block_ids)], [tuple(remote_block_ids)]
+
+    def _get_dcp_port_mapping(
+        self, req_id: str, meta: ReqMeta, prefill_tp_size: int, r_blk: int, has_replicated_attention: bool
+    ) -> list[list[int]]:
+        """Cache ports by engine unless a replicated group selects sources per request."""
+        engine_id = meta.remote_engine_id
+        cached = self.local_remote_block_port_mapping.setdefault(engine_id, None)
+        if cached is not None and not has_replicated_attention:
+            return cached
+
+        p_node_cp_group_meta, d_node_cp_group_meta, mappings = transfer_plan.local_remote_block_port_mappings(
+            num_key_value_heads=self.num_key_value_heads,
+            use_mla=self.use_mla,
+            use_sparse=self.use_sparse,
+            prefill_tp_size=prefill_tp_size,
+            remote_cp_size=meta.remote_dcp_size,
+            local_cp_size=self.dcp_size,
+            remote_pcp_size=meta.remote_pcp_size,
+            remote_dcp_size=meta.remote_dcp_size,
+            remote_port=meta.remote_port,
+            decode_tp_size=self.tp_size,
+            decode_pcp_size=self.pcp_size,
+            decode_dcp_size=self.dcp_size,
+            decode_side_channel_port=self.side_channel_port,
+            r_blk=r_blk,
+        )
+        logger.info(
+            "p_node_cp_group_meta is:: %s. d_node_cp_group_meta is:: %s. local_remote_block_port_mappings is:: %s. ",
+            p_node_cp_group_meta,
+            d_node_cp_group_meta,
+            mappings,
+        )
+        if has_replicated_attention:
+            self._add_group_source_ports(req_id, meta, mappings)
+        self.local_remote_block_port_mapping[engine_id] = mappings[self.handshake_port]
+        self.remote_port_send_num[engine_id] = transfer_plan.remote_port_send_num(
+            remote_port=meta.remote_port,
+            remote_pcp_size=meta.remote_pcp_size,
+            prefill_tp_size=prefill_tp_size,
+            kv_port=self.vllm_config.kv_transfer_config.kv_port,
+            remote_multi_nodes_meta_mapping=meta.remote_multi_nodes_meta_mapping,
+            remote_host=meta.remote_host,
+            remote_engine_id=meta.remote_engine_id,
+            local_remote_block_port_mappings=mappings,
+        )
+        return mappings[self.handshake_port]
 
     def _get_kv_split_metadata(
         self,
@@ -1204,142 +1202,8 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
 
         prefill_tp_size: int = meta.remote_ptp_size if meta.remote_ptp_size is not None else self._prefill_tp_size
 
-        is_decode_only_dcp = self.dcp_size > 1 and meta.remote_dcp_size == 1
-        if is_decode_only_dcp:
-            return self._get_decode_only_dcp_metadata(req_id, meta, prefill_tp_size)
-        if self.dcp_size == meta.remote_dcp_size == 1:
-            if self._is_hma_required or any(
-                is_dcp_replicated_attention_group(spec) for spec, _ in self.kv_group2layeridx.values()
-            ):
-                chosen_rank_list, _ = self._get_hybrid_remote_rank_group_pulls(req_id, prefill_tp_size)
-            else:
-                chosen_rank_list = self._get_remote_rank(req_id, prefill_tp_size)
-
-            # Select the same TP rank in the chosen PCP replica.
-            # E.g. TP2/PP1, PCP rank 1, TP rank 1: offset = 2, port = base + 3.
-            pcp_offset = self._get_selected_pcp_rank(req_id, meta.remote_pcp_size) * prefill_tp_size
-            remote_handshake_port_list = [[x + meta.remote_port + pcp_offset for x in chosen_rank_list]]
-            # Complete KV replicas use the same logical-to-kernel block mapping
-            # as the non-CP path.
-            use_transfer_group_block_ids = transfer_groups_need_independent_block_ids(
-                self.kv_group2layeridx,
-                self.block_size_scale,
-            )
-            local_block_ids: list[list[int]]
-            remote_block_ids: list[list[int]]
-            if use_transfer_group_block_ids:
-                local_block_ids = [[] for _ in self.kv_group2layeridx]
-                remote_block_ids = [[] for _ in self.kv_group2layeridx]
-            else:
-                local_block_ids = [[] for _ in meta.local_block_ids]
-                remote_block_ids = [[] for _ in meta.remote_block_ids]
-            for group_idx, (group_spec, layer_indices) in self.kv_group2layeridx.items():
-                local_kernel_block_ids, remote_kernel_block_ids = self._get_kernel_block_ids(
-                    layer_indices, meta, group_idx, group_spec
-                )
-                block_id_idx = (
-                    group_idx if use_transfer_group_block_ids else self._get_kv_cache_group_id(group_idx, group_spec)
-                )
-                local_block_ids[block_id_idx] = local_kernel_block_ids
-                remote_block_ids[block_id_idx] = remote_kernel_block_ids
-            local_block_ids_list = [tuple(local_block_ids) for _ in remote_handshake_port_list]
-            remote_block_ids_list = [tuple(remote_block_ids) for _ in remote_handshake_port_list]
-            return (
-                remote_handshake_port_list,
-                local_block_ids_list,
-                remote_block_ids_list,
-            )
-
-        def context_parallel_parameters_check():
-            pull_context_parallel_parameters_check(
-                remote_cp_size=remote_cp_size,
-                local_cp_size=local_cp_size,
-                use_mla=self.use_mla,
-                use_sparse=self.use_sparse,
-                num_key_value_heads=self.num_key_value_heads,
-                prefill_tp_size=prefill_tp_size,
-                decode_tp_size=self.tp_size,
-            )
-
-        def get_kv_head_groups(tp_size):
-            return pull_kv_head_groups(
-                num_key_value_heads=self.num_key_value_heads,
-                use_mla=self.use_mla,
-                use_sparse=self.use_sparse,
-                tp_size=tp_size,
-            )
-
-        def get_cp_group_meta(tp_size, pcp_size, dcp_size, port_base):
-            return pull_cp_group_meta(
-                num_key_value_heads=self.num_key_value_heads,
-                use_mla=self.use_mla,
-                use_sparse=self.use_sparse,
-                tp_size=tp_size,
-                pcp_size=pcp_size,
-                dcp_size=dcp_size,
-                port_base=port_base,
-            )
-
-        def get_local_remote_block_port_mappings():
-            p_node_cp_group_meta, d_node_cp_group_meta, mappings = pull_local_remote_block_port_mappings(
-                num_key_value_heads=self.num_key_value_heads,
-                use_mla=self.use_mla,
-                use_sparse=self.use_sparse,
-                prefill_tp_size=prefill_tp_size,
-                remote_cp_size=remote_cp_size,
-                local_cp_size=local_cp_size,
-                remote_pcp_size=meta.remote_pcp_size,
-                remote_dcp_size=meta.remote_dcp_size,
-                remote_port=meta.remote_port,
-                decode_tp_size=self.tp_size,
-                decode_pcp_size=self.pcp_size,
-                decode_dcp_size=self.dcp_size,
-                decode_side_channel_port=self.side_channel_port,
-                r_blk=r_blk,
-            )
-            logger.info(
-                "p_node_cp_group_meta is:: %s. d_node_cp_group_meta is:: %s. "
-                "local_remote_block_port_mappings is:: %s. ",
-                p_node_cp_group_meta,
-                d_node_cp_group_meta,
-                mappings,
-            )
-
-            return mappings
-
-        def get_remote_port_send_num(
-            local_remote_block_port_mappings: dict[int, list[list[int]]],
-        ) -> dict[int, RemotePortInfo]:
-            return pull_remote_port_send_num(
-                remote_port=meta.remote_port,
-                remote_pcp_size=meta.remote_pcp_size,
-                prefill_tp_size=prefill_tp_size,
-                kv_port=self.vllm_config.kv_transfer_config.kv_port,
-                remote_multi_nodes_meta_mapping=meta.remote_multi_nodes_meta_mapping,
-                remote_host=meta.remote_host,
-                remote_engine_id=meta.remote_engine_id,
-                local_remote_block_port_mappings=local_remote_block_port_mappings,
-            )
-
-        def _set_hma_shared_port(prefill_tp_size, meta, remote_handshake_port_list, req_id):
-            """Delegate HMA attention replica balancing / Mamba port append to transfer_plan."""
-            if self._is_hma_required and not (self.use_mla or self.use_sparse):
-                chosen_tp_list = self._get_remote_rank(req_id, prefill_tp_size)
-            else:
-                chosen_tp_list = []
-            return pull_set_hma_shared_port(
-                is_hma_required=self._is_hma_required,
-                use_mla=self.use_mla,
-                use_sparse=self.use_sparse,
-                num_key_value_heads=self.num_key_value_heads,
-                prefill_tp_size=prefill_tp_size,
-                remote_port=meta.remote_port,
-                remote_dcp_size=meta.remote_dcp_size,
-                decode_tp_size=self.tp_size,
-                decode_tp_rank=self.tp_rank,
-                chosen_tp_list=chosen_tp_list,
-                remote_handshake_port_list=remote_handshake_port_list,
-            )
+        if meta.remote_dcp_size == 1:
+            return self._get_unsharded_prefill_metadata(req_id, meta, prefill_tp_size)
 
         remote_block_size, local_cp_rank, local_cp_size, remote_cp_size, r_blk = self._get_local_remote_cp_params(meta)
 
@@ -1347,24 +1211,10 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
         # the shared kernel size, so no remote handshake scale is needed here.
         group_kernel_params = self._get_group_kernel_params(remote_block_size)
 
-        if meta.remote_engine_id not in self.local_remote_block_port_mapping:
-            self.local_remote_block_port_mapping[meta.remote_engine_id] = None
-
         has_replicated_attention = any(
             is_dcp_replicated_attention_group(spec) for spec, _ in self.kv_group2layeridx.values()
         )
-        if self.local_remote_block_port_mapping[meta.remote_engine_id] is None or has_replicated_attention:
-            local_remote_block_port_mappings = get_local_remote_block_port_mappings()
-            if has_replicated_attention:
-                self._add_group_source_ports(req_id, meta, local_remote_block_port_mappings)
-            self.local_remote_block_port_mapping[meta.remote_engine_id] = local_remote_block_port_mappings[
-                self.handshake_port
-            ]
-            self.remote_port_send_num[meta.remote_engine_id] = get_remote_port_send_num(
-                local_remote_block_port_mappings
-            )
-
-        local_remote_block_port_mapping = copy.deepcopy(self.local_remote_block_port_mapping[meta.remote_engine_id])
+        port_mapping = self._get_dcp_port_mapping(req_id, meta, prefill_tp_size, r_blk, has_replicated_attention)
 
         num_external_blocks = math.ceil(meta.num_external_tokens / self.block_size)
         num_external_blocks_p = math.ceil(meta.num_external_tokens / remote_block_size)
@@ -1391,43 +1241,15 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
             f"meta.num_prompt_blocks({meta.num_prompt_blocks}), num_external_blocks({num_external_blocks})"
         )
 
-        remote_block_nums_all = [meta.num_prompt_blocks // remote_cp_size] * remote_cp_size
-        num_remain_blocks = meta.num_prompt_blocks % remote_cp_size
-        for i in range(num_remain_blocks):
-            remote_block_nums_all[i] += 1
-        last_block_location = (num_remain_blocks + remote_cp_size - 1) % remote_cp_size
-
-        # Considering prefix cache, the remote_block_nums_all should be revised
-        num_prefix_cached_blocks = meta.num_prompt_blocks - num_external_blocks_p
-        remote_block_nums_all = [num - num_prefix_cached_blocks // remote_cp_size for num in remote_block_nums_all]
-        num_remain_blocks = num_prefix_cached_blocks % remote_cp_size
-        for i in range(num_remain_blocks):
-            remote_block_nums_all[i] -= 1
-
-        # make sure the last block (which may be unfull) of P nodes is put to the last block of D node
-        remote_block_nums: list[int] = []
-        shard_cp_ranks: list[int] = []
-        final_block_idx: int | None = None
-
-        for cp_rank, block_num in enumerate(remote_block_nums_all):
-            # When r_blk = 1, it degrades to the original cp_rank % Lcp rule.
-            if (cp_rank // r_blk - local_cp_rank) % min(local_cp_size, remote_cp_size) == 0:
-                if last_block_location == cp_rank:
-                    final_block_idx = len(remote_block_nums)
-                remote_block_nums.append(block_num)
-                shard_cp_ranks.append(cp_rank)
-
-        assert local_remote_block_port_mapping is not None
-        if final_block_idx is not None:
-            final_block_num = remote_block_nums.pop(final_block_idx)
-            shard_cp_ranks.append(shard_cp_ranks.pop(final_block_idx))
-            remote_block_nums.append(final_block_num)
-            for mapping in local_remote_block_port_mapping:
-                final_block_port = mapping.pop(final_block_idx)
-                mapping.append(final_block_port)
-
-        # Number of matched P-blocks in the prefix (Note: use P-side unit)
-        num_prefix_p_blocks = num_prefix_cached_blocks
+        shard_cp_ranks, remote_handshake_port_list = transfer_plan.dcp_shard_sources(
+            port_mapping=port_mapping,
+            local_cp_rank=local_cp_rank,
+            local_cp_size=local_cp_size,
+            remote_cp_size=remote_cp_size,
+            r_blk=r_blk,
+            num_prompt_blocks=meta.num_prompt_blocks,
+        )
+        num_prefix_p_blocks = meta.num_prompt_blocks - num_external_blocks_p
         if r_blk > 1:
             # The prefix match granularity for D is Bd = r_blk * Bp, so P0 must be an integer multiple of r_blk.
             assert num_prefix_p_blocks % r_blk == 0, (
@@ -1439,35 +1261,32 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
         num_prefix_d_blocks = num_prefix_p_blocks // r_blk
         first_d = num_prefix_d_blocks + ((local_cp_rank - num_prefix_d_blocks) % local_cp_size)
 
-        remote_handshake_port_list, local_block_ids_list, remote_block_ids_list = [], [], []
-        for idx in range(len(local_remote_block_port_mapping[0])):
-            mapping_list = []
-            for mapping in local_remote_block_port_mapping:
-                mapping_list.append(mapping[idx])
-            remote_handshake_port_list.append(mapping_list)
+        if self._is_hma_required and not (self.use_mla or self.use_sparse):
+            remote_handshake_port_list = transfer_plan.set_hma_shared_port(
+                is_hma_required=self._is_hma_required,
+                use_mla=self.use_mla,
+                use_sparse=self.use_sparse,
+                num_key_value_heads=self.num_key_value_heads,
+                prefill_tp_size=prefill_tp_size,
+                remote_port=meta.remote_port,
+                remote_dcp_size=meta.remote_dcp_size,
+                decode_tp_size=self.tp_size,
+                decode_tp_rank=self.tp_rank,
+                chosen_tp_list=self._get_remote_rank(req_id, prefill_tp_size),
+                remote_handshake_port_list=remote_handshake_port_list,
+            )
 
-        # Attention port TP offset = kv_head_group_offset + dcp_repeat_offset + dcp_rank
-        # Within the same head group, only the TP replicas that share the same dcp_rank but have
-        # different dcp_repeat hold the exact same attention KV shard. Therefore, substitution is
-        # strictly limited to the dcp_repeat (replica) dimension. The head group and dcp_rank parts
-        # must be preserved as-is; otherwise, different DCP shards will end up fetching duplicated KV caches.
-        remote_handshake_port_list = _set_hma_shared_port(prefill_tp_size, meta, remote_handshake_port_list, req_id)
-
-        # the local_block_ids_list and remote_block_ids_list are related with remote_handshake_port_list
-        # such as: local_block_ids_list[[1],[2],[5],[6]], remote_block_ids_list[[1],[1],[1],[1]],
-        # remote_handshake_port_list[[30000],[30001],[30004],[30005]]
-        # D rank will get remote block 1 in port 30004 and save it in local block 5
-
+        local_block_ids_list, remote_block_ids_list = [], []
         shard_pulls = self._get_dcp_shard_pulls(
             remote_handshake_port_list, prefill_tp_size, meta.remote_port, meta.remote_pcp_size, req_id
         )
         for remote_kv_id in range(len(remote_handshake_port_list)):
             active_groups = {pull.group_id for pulls in shard_pulls[remote_kv_id] for pull in pulls}
-            num_blocks_to_pull = remote_block_nums[remote_kv_id]
-            # rank-local index of this shard's first external block; used both to slice
-            # the remote ids and to derive the matching local kernel positions.
+            # This rank owns blocks rank, rank + remote_cp_size, ... . Skip its cached prefix.
             shard_cp_rank = shard_cp_ranks[remote_kv_id]
-            remote_first = (num_prefix_p_blocks - shard_cp_rank + remote_cp_size - 1) // remote_cp_size
+            remote_first = len(range(shard_cp_rank, num_prefix_p_blocks, remote_cp_size))
+            remote_stop = len(range(shard_cp_rank, meta.num_prompt_blocks, remote_cp_size))
+            num_blocks_to_pull = remote_stop - remote_first
 
             group_remote_block_ids: list[list[int]]
             group_local_block_ids: list[list[int]]
@@ -1503,9 +1322,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
                 # chunk_starts down to the transfer stage. A shard that pulls nothing has
                 # n == 0, so both kernel lists naturally come out empty.
                 _, remote_scale, kernel_size = group_kernel_params[group_idx]
-                remote_logical = list(
-                    meta.remote_block_ids[kv_cache_group_id][remote_first : remote_first + num_blocks_to_pull]
-                )
+                remote_logical = list(meta.remote_block_ids[kv_cache_group_id][remote_first:remote_stop])
                 if local_cp_size > remote_cp_size:
                     remote_logical = [
                         block_id
@@ -1557,7 +1374,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
         req_id: str = "",
     ) -> list[list[list[GroupPull]]]:
         """Thin delegate for transfer_plan.dcp_shard_pulls."""
-        return pull_dcp_shard_pulls(
+        return transfer_plan.dcp_shard_pulls(
             remote_handshake_port_list=remote_handshake_port_list,
             prefill_tp_size=prefill_tp_size,
             remote_base_port=remote_base_port,
@@ -1581,7 +1398,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
         remote_dcp_size: int = 1,
     ) -> list[list[list[GroupPull]]]:
         """Thin delegate for transfer_plan.group_pulls_metadata."""
-        return pull_group_pulls_metadata(
+        return transfer_plan.group_pulls_metadata(
             req_id=req_id,
             remote_handshake_port_list=remote_handshake_port_list,
             prefill_tp_size=prefill_tp_size,
@@ -1604,7 +1421,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
         tp_rank: int | None = None,
     ) -> tuple[list[int], dict[int, list[GroupPull]]]:
         """Thin delegate for transfer_plan.hybrid_remote_rank_group_pulls."""
-        return pull_hybrid_remote_rank_group_pulls(
+        return transfer_plan.hybrid_remote_rank_group_pulls(
             req_id=req_id,
             prefill_tp_size=prefill_tp_size,
             tp_rank=tp_rank,
@@ -1753,7 +1570,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
 
     def _get_sfa_replicate_k_block_ids(self, meta: ReqMeta) -> tuple[BlockIds, BlockIds]:
         """Thin delegate for transfer_plan.sfa_replicate_k_block_ids."""
-        return pull_sfa_replicate_k_block_ids(
+        return transfer_plan.sfa_replicate_k_block_ids(
             meta=meta,
             use_sfa_sparse=self.use_sfa_sparse,
             enable_sfa_dcp_replicated_indexer=self.enable_sfa_dcp_replicated_indexer,
@@ -1917,7 +1734,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
         remote_engine_id: str,
         remote_multi_nodes_meta_mapping: dict,
     ):
-        return pull_remote_host_info_by_port(
+        return transfer_plan.remote_host_info_by_port(
             base_port=base_port,
             remote_handshake_port=remote_handshake_port,
             remote_host=remote_host,
@@ -1997,7 +1814,7 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
         use_mla: bool | None = None,
     ) -> list[list[int]]:
         """Thin delegate for transfer_plan.remote_ranks_for_req."""
-        return pull_remote_ranks_for_req(
+        return transfer_plan.remote_ranks_for_req(
             req_id=req_id,
             prefill_tp_size=prefill_tp_size,
             num_key_value_heads=num_key_value_heads,
